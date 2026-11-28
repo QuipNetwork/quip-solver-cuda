@@ -1,6 +1,7 @@
 //! QUI-2554: weighted msa on small, dense models. `#[ignore]`: run with
 //! `make test-gpu`.
 
+use quip_protocol::scoring::energy_milli;
 use quip_solver_cuda::cuda_device::{CudaDevice, MsaLane};
 use quip_solver_cuda::streaming::{bench_one, max_reads};
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams, SamplerResult};
@@ -52,6 +53,29 @@ fn read_counts() -> Vec<usize> {
     }
 }
 
+/// Lowest energy over all 2^n states, in milli. n <= 16.
+fn brute_force_min(g: &IsingGraph) -> i64 {
+    let n = g.h.len();
+    (0u32..(1 << n))
+        .map(|bits| {
+            let spins: Vec<i8> = (0..n)
+                .map(|i| if bits >> i & 1 == 1 { 1 } else { -1 })
+                .collect();
+            energy_milli(&spins, &g.h, &g.j, &g.edges)
+        })
+        .min()
+        .unwrap()
+}
+
+fn anneal(num_reads: usize, num_sweeps: usize) -> SampleParams {
+    SampleParams {
+        num_reads,
+        num_sweeps,
+        sweeps_per_beta: 4,
+        ..SampleParams::default()
+    }
+}
+
 /// QUI-2554 finding 4: every replica shared each Metropolis draw, so the
 /// reads of a job merged onto one trajectory.
 #[test]
@@ -78,11 +102,208 @@ fn weighted_reads_stay_distinct_at_a_fixed_temperature() {
             )
             .expect("weighted dense model");
             assert_eq!(reads.len(), num_reads);
+            // Above three quarters: two replicas that share a draw, such as
+            // the same lane of two words, leave half at most.
             assert!(
-                distinct(&reads) >= num_reads / 2,
+                distinct(&reads) * 4 >= num_reads * 3,
                 "{lane:?} at {num_reads} reads: {} distinct states",
                 distinct(&reads)
             );
         }
+    }
+}
+
+/// A seed gives the same reads again on the weighted kernels, and another
+/// seed gives different ones. The anneal is hot and short, so two seeds
+/// agree by chance on no read.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_reads_repeat_for_a_seed() {
+    let g = dense_weighted(20);
+    for lane in [MsaLane::I32, MsaLane::F32] {
+        for num_reads in read_counts() {
+            let spins = |seed: u64| -> Vec<Vec<i8>> {
+                let params = SampleParams {
+                    num_reads,
+                    num_sweeps: 8,
+                    beta_range: Some((0.01, 0.02)),
+                    seed,
+                    ..SampleParams::default()
+                };
+                let (reads, _) = bench_one(
+                    device(KernelKind::Msa),
+                    &g,
+                    &params,
+                    KernelKind::Msa,
+                    Some(lane),
+                )
+                .expect("weighted dense model");
+                reads.into_iter().map(|r| r.spins).collect()
+            };
+            let first = spins(11);
+            assert_eq!(first, spins(11), "{lane:?} at {num_reads} reads");
+            assert_ne!(first, spins(12), "{lane:?} at {num_reads} reads");
+        }
+    }
+}
+
+/// `K_20` weighted, 64 reads, 2,000 sweeps: the QUI-2554 workload. Before this
+/// change msa took about 7 times the kernel time of sa.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_dense_kernel_time_is_at_most_sa() {
+    let g = dense_weighted(20);
+    let params = anneal(64, 2000);
+    let time = |kind, lane| {
+        let _warm = bench_one(device(kind), &g, &params, kind, lane).expect("warm-up");
+        (0..5)
+            .map(|_| {
+                bench_one(device(kind), &g, &params, kind, lane)
+                    .expect("run")
+                    .1
+                    .kernel_ns
+            })
+            .min()
+            .unwrap()
+    };
+    let msa = time(KernelKind::Msa, Some(MsaLane::I32));
+    let sa = time(KernelKind::Sa, None);
+    eprintln!("K_20 weighted, 64 reads, 2000 sweeps: msa {msa} ns, sa {sa} ns");
+    assert!(msa <= sa, "msa {msa} ns is slower than sa {sa} ns");
+}
+
+/// A ring of `ring` spins has two colour classes of `ring / 2`. The last spin
+/// joins spins 0 and 1, so it is alone in a third class. At 64 reads the
+/// classes of 20 and 64 take the byte mode at 1 and 2 bytes, the class of 200
+/// takes whole words, and the single spin takes the lane mode.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_class_sizes_of_every_layout_reach_the_aligned_ground_state() {
+    for ring in [40, 128, 400] {
+        let mut edges: Vec<(usize, usize)> = (0..ring).map(|i| (i, (i + 1) % ring)).collect();
+        edges.extend([(ring, 0), (ring, 1)]);
+        let w = [0.25, 0.5, 0.75, 1.0, 1.25, 1.75];
+        let j: Vec<f64> = (0..edges.len()).map(|k| -w[(k * 5 + 1) % 6]).collect();
+        let g = IsingGraph::new(vec![0.5; ring + 1], j, edges);
+        let expected = energy_milli(&vec![-1i8; ring + 1], &g.h, &g.j, &g.edges);
+        for lane in [MsaLane::I32, MsaLane::F32] {
+            for num_reads in read_counts() {
+                let (reads, _) = bench_one(
+                    device(KernelKind::Msa),
+                    &g,
+                    &anneal(num_reads, 1024),
+                    KernelKind::Msa,
+                    Some(lane),
+                )
+                .expect("mixed classes");
+                assert_eq!(
+                    reads.iter().map(|r| r.energy_milli).min().unwrap(),
+                    expected,
+                    "ring {ring}, {lane:?}, {num_reads} reads"
+                );
+            }
+        }
+    }
+}
+
+/// The kernel packs the field sums of a word into lanes of 8, 16 or 32 bits,
+/// by the largest `|h| + sum |J|` of a spin in integer units. The scales 12 and
+/// 1200 put that above 255 and above 65,535. The third decimal keeps the
+/// coefficients from sharing a factor that would shrink them again.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_wide_fields_reach_the_aligned_ground_state() {
+    let ring = 400;
+    for scale in [12.0, 1200.0] {
+        let mut edges: Vec<(usize, usize)> = (0..ring).map(|i| (i, (i + 1) % ring)).collect();
+        edges.extend([(ring, 0), (ring, 1)]);
+        let w = [0.25, 0.5, 0.75, 1.0, 1.25, 1.75];
+        let jitter = [0.0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006];
+        let j: Vec<f64> = (0..edges.len())
+            .map(|k| -(w[(k * 5 + 1) % 6] * scale + jitter[k % 7]))
+            .collect();
+        let g = IsingGraph::new(vec![0.5 * scale; ring + 1], j, edges);
+        let expected = energy_milli(&vec![-1i8; ring + 1], &g.h, &g.j, &g.edges);
+        for lane in [MsaLane::I32, MsaLane::F32] {
+            for num_reads in read_counts() {
+                let (reads, _) = bench_one(
+                    device(KernelKind::Msa),
+                    &g,
+                    &anneal(num_reads, 1024),
+                    KernelKind::Msa,
+                    Some(lane),
+                )
+                .expect("wide fields");
+                assert_eq!(
+                    reads.iter().map(|r| r.energy_milli).min().unwrap(),
+                    expected,
+                    "scale {scale}, {lane:?}, {num_reads} reads"
+                );
+            }
+        }
+    }
+}
+
+/// Spin 12 has a field and no edge. Five reads is not a multiple of 8.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_isolated_spin_and_odd_read_count() {
+    let base = dense_weighted(12);
+    let mut h = base.h.clone();
+    h.push(1.5);
+    let g = IsingGraph::new(h, base.j.clone(), base.edges.to_vec());
+    for lane in [MsaLane::I32, MsaLane::F32] {
+        let (reads, _) = bench_one(
+            device(KernelKind::Msa),
+            &g,
+            &anneal(5, 1024),
+            KernelKind::Msa,
+            Some(lane),
+        )
+        .expect("isolated spin");
+        assert_eq!(reads.len(), 5);
+        assert!(
+            reads.iter().all(|r| r.spins[12] == -1),
+            "the isolated spin opposes its field"
+        );
+        assert_eq!(
+            reads.iter().map(|r| r.energy_milli).min().unwrap(),
+            brute_force_min(&g)
+        );
+    }
+}
+
+/// Where msa loses its advantage over sa. Prints one line for each degree and
+/// asserts nothing: the benchmark page records the table.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn print_kernel_time_by_degree() {
+    let params = anneal(64, 2000);
+    for n in [6, 11, 21] {
+        let g = dense_weighted(n);
+        let time = |kind, lane| {
+            (0..3)
+                .map(|_| {
+                    bench_one(device(kind), &g, &params, kind, lane)
+                        .expect("run")
+                        .1
+                        .kernel_ns
+                })
+                .min()
+                .unwrap()
+        };
+        eprintln!(
+            "degree {}: msa i32 {} ns, msa f32 {} ns, sa {} ns",
+            n - 1,
+            time(KernelKind::Msa, Some(MsaLane::I32)),
+            time(KernelKind::Msa, Some(MsaLane::F32)),
+            time(KernelKind::Sa, None)
+        );
     }
 }

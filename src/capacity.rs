@@ -211,6 +211,11 @@ pub const MSA_STATIC_SHARED_BYTES: usize = 16;
 /// Dynamic shared memory the msa kernel uses outside the spin state: the
 /// 8192-byte threshold row plus 64 `u64` acceptance cuts (`MSA_ROW` and
 /// `MSA_MAX_FIELD + 1` in `kernels/msa.cu`).
+///
+/// The weighted builds read neither. While a model starts they hold one `int`
+/// in the same space, and the I32 build then keeps the acceptance thresholds
+/// of the current rung there (up to 4352 `u16` entries), so a weighted session
+/// must keep this allocation.
 pub const MSA_FIXED_SHARED_BYTES: usize = 8192 + 64 * 8;
 
 /// Dynamic shared memory one msa block may ask for on a device with this
