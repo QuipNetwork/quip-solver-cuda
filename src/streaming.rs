@@ -1989,12 +1989,18 @@ impl SlotState {
 
     /// Retire the ACTIVE job and promote NEXT (if any) into its place.
     /// Returns the retired job, or `None` if this nonce was already idle.
-    fn rotate_on_completion(&mut self) -> Option<ActiveSlot> {
+    ///
+    /// `nonce_ctrl` is this nonce's ctrl words from the poll at `seen` that
+    /// showed the completion. The kernel claims NEXT as soon as it publishes
+    /// the completion, so that poll usually shows the promoted slot active
+    /// already, and its device clock starts there.
+    fn rotate_on_completion(&mut self, nonce_ctrl: &[i32], seen: Instant) -> Option<ActiveSlot> {
         let done = self.active.take()?;
-        self.active = self
-            .next
-            .take()
-            .map(|(slot, job)| ActiveSlot::new(slot, job));
+        self.active = self.next.take().map(|(slot, job)| {
+            let mut promoted = ActiveSlot::new(slot, job);
+            promoted.observe(nonce_ctrl[usize::from(slot)], seen, seen);
+            promoted
+        });
         Some(done)
     }
 
@@ -2408,7 +2414,8 @@ fn scan_completions(
         let reads = sess.download_slot(nonce_id, active_slot);
         budget.charge(Bucket::Download, downloaded);
         // Always `Some`: `active` was matched immediately above.
-        let Some(done) = slot.rotate_on_completion() else {
+        let nonce_ctrl = &ctrl[nonce_id * CTRL_STRIDE..][..CTRL_STRIDE];
+        let Some(done) = slot.rotate_on_completion(nonce_ctrl, seen) else {
             continue;
         };
         budget.record_completions(1);
@@ -3084,7 +3091,11 @@ mod tests {
         assert_ne!(active.slot, *next_slot, "ACTIVE and NEXT must not collide");
 
         // Completing ACTIVE hands back job 1 and promotes job 2 in place.
-        let done = slot.rotate_on_completion().expect("a job was active");
+        let idle = [0; CTRL_STRIDE];
+        let now = Instant::now();
+        let done = slot
+            .rotate_on_completion(&idle, now)
+            .expect("a job was active");
         assert_eq!(done.slot, 0);
         assert_eq!(done.job.job_id, vec![1]);
         assert!(!slot.is_idle());
@@ -3093,10 +3104,34 @@ mod tests {
         assert_eq!(slot.free_slot(), Some(0));
 
         // Completing again with no NEXT queued leaves the nonce idle.
-        let done = slot.rotate_on_completion().expect("job 2 was promoted");
+        let done = slot
+            .rotate_on_completion(&idle, now)
+            .expect("job 2 was promoted");
         assert_eq!(done.job.job_id, vec![2]);
         assert!(slot.is_idle());
-        assert!(slot.rotate_on_completion().is_none());
+        assert!(slot.rotate_on_completion(&idle, now).is_none());
+    }
+
+    #[test]
+    fn a_promoted_slot_already_active_starts_its_clock_at_that_poll() {
+        let seen = Instant::now();
+        let mut ctrl = [0; CTRL_STRIDE];
+        ctrl[0] = SLOT_COMPLETE;
+        ctrl[1] = SLOT_ACTIVE;
+        let mut slot = SlotState::default();
+        slot.assign_active(0, job(1));
+        slot.assign_next(1, job(2));
+        slot.rotate_on_completion(&ctrl, seen).expect("job 1 done");
+        let promoted = slot.active.as_ref().expect("job 2 promoted");
+        assert_eq!(promoted.kernel_started, Some(seen));
+
+        // A NEXT slot the kernel has not claimed yet waits for a later poll.
+        ctrl[1] = SLOT_READY;
+        let mut slot = SlotState::default();
+        slot.assign_active(0, job(1));
+        slot.assign_next(1, job(2));
+        slot.rotate_on_completion(&ctrl, seen).expect("job 1 done");
+        assert_eq!(slot.active.as_ref().expect("job 2").kernel_started, None);
     }
 
     #[test]

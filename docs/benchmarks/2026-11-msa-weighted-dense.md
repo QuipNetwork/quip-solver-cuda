@@ -85,8 +85,8 @@ These two times come from one test, which runs each size once after a warm-up.
 
 ## What changed in the kernel
 
-- Each lane of each replica word has its own draw. One hash gives the draws of four lanes.
-- The Metropolis test reads a threshold table for the current rung. No branch depends on the lane.
+- Each lane of each replica word has its own draw. One hash gives the draws of four lanes on the I32 lane and of two lanes on the F32 lane.
+- On the I32 lane, the Metropolis test reads a threshold table for the current rung where the rung has one. No branch depends on the lane. The F32 lane computes the exponential for each lane.
 - A thread sums the bond weights of its lanes in packed registers.
   The largest local field of the model sets the lane width: 8, 16, or 32 bits.
 - A small color class runs one thread for each lane. In a larger class, a thread owns 1, 2, 4, or 8 bytes of a word.

@@ -60,6 +60,7 @@ The local field bound is the largest of these sums.
 - **Gibbs:** accepts models whose absolute coefficients are at most 127 times the model's GCD step.
   Gibbs refuses models that need a wide path.
 - **MSA:** accepts models of degree at most 60.
+  A salt lease stops at degree 20, as the lease section describes.
   Unit models of degree at most 20 use the unit-weight kernel.
   All other models use the weighted kernel at the model's GCD step.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
@@ -168,8 +169,11 @@ Kept and audited salts receive a full MSA solve with exact host scoring.
 
 The probe requires zero fields, both −1000 and +1000 milli couplings, degree
 at most 20, and a topology that fits the device's shared memory.
-Other supported models use Direct mode, which fully solves every salt.
+Other supported models of degree at most 20 use Direct mode, which fully solves every salt.
 This includes weighted models and the production topology on Turing's 64 KB budget.
+A lease on a topology of degree 21 to 60 fails with a capacity error.
+The identity states one degree limit, 60, so the coordinator admits that lease
+and the solver refuses it. Send a model of that degree as a job.
 SA and Gibbs solve jobs sent by the coordinator.
 
 Plain stream sessions do not take the lease turn. A sustained full-width plain

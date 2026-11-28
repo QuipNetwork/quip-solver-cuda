@@ -198,7 +198,7 @@ pub const MSA_THREADS_PER_NONCE: u32 = 256;
 pub const MSA_MAX_DEGREE: usize = 20;
 
 /// Neighbours per spin the weighted msa kernels accept. The kernels have no
-/// compile-time bound: above this degree msa loses its lead over sa, so a
+/// compile-time bound: 60 is the highest degree measured and tested, so a
 /// denser topology is refused per job.
 pub const MSA_WEIGHTED_MAX_DEGREE: usize = 60;
 
