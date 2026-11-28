@@ -248,6 +248,33 @@ pub fn msa_budget(dynamic_shared_bytes: usize, words: usize) -> usize {
     dynamic_shared_bytes.saturating_sub(MSA_FIXED_SHARED_BYTES) / per_node
 }
 
+/// Most replica words per spin one weighted msa job runs: 1,024 reads.
+pub const MSA_SESSION_MAX_WORDS: usize = 16;
+
+/// Replica words per spin for one weighted msa job of `nodes` spins and
+/// `reads` reads: the smallest power of two that holds the reads at 64 for
+/// each word, lowered to the largest power of two, of at most
+/// [`MSA_SESSION_MAX_WORDS`], whose state fits `dynamic_shared_bytes`.
+///
+/// `None` when one word does not fit.
+#[must_use]
+pub fn msa_session_words(dynamic_shared_bytes: usize, nodes: usize, reads: usize) -> Option<usize> {
+    let wanted = reads
+        .max(1)
+        .div_ceil(MSA_LANES)
+        .checked_next_power_of_two()
+        .unwrap_or(MSA_SESSION_MAX_WORDS)
+        .min(MSA_SESSION_MAX_WORDS);
+    let mut words = wanted;
+    while msa_shared_bytes(nodes, words) > dynamic_shared_bytes {
+        if words == 1 {
+            return None;
+        }
+        words /= 2;
+    }
+    Some(words)
+}
+
 /// Replica words per spin an msa session on this device uses for `nodes`
 /// spins: the most it can hold, down to one.
 ///
@@ -647,6 +674,27 @@ mod tests {
     #[test]
     fn msa_budget_at_one_word_doubles_the_turing_ceiling() {
         assert_eq!(msa_budget(msa_dynamic_shared_bytes(65_536), 1), 7102);
+    }
+
+    #[test]
+    fn session_words_follow_the_reads_and_the_shared_memory() {
+        let dynamic = msa_dynamic_shared_bytes(101_376);
+        assert_eq!(msa_session_words(dynamic, 20, 1), Some(1));
+        assert_eq!(msa_session_words(dynamic, 20, 64), Some(1));
+        assert_eq!(msa_session_words(dynamic, 20, 65), Some(2));
+        assert_eq!(msa_session_words(dynamic, 20, 200), Some(4));
+        assert_eq!(msa_session_words(dynamic, 20, 1024), Some(16));
+        assert_eq!(msa_session_words(dynamic, 20, 5000), Some(16));
+        // (101,360 - 8,704) / 8 = 11,582 words of state: 16 words to 723
+        // spins, 4 words to 2,895, 2 words to 5,791.
+        assert_eq!(msa_session_words(dynamic, 723, 1024), Some(16));
+        assert_eq!(msa_session_words(dynamic, 724, 1024), Some(8));
+        assert_eq!(msa_session_words(dynamic, 4577, 1024), Some(2));
+        assert_eq!(
+            msa_session_words(msa_dynamic_shared_bytes(65_536), 4577, 1024),
+            Some(1)
+        );
+        assert_eq!(msa_session_words(dynamic, 20_000, 64), None);
     }
 
     /// Turing holds Advantage2 at one word and nowhere near it at two, so

@@ -330,6 +330,72 @@ fn degree_60_runs_and_degree_61_is_refused() {
     );
 }
 
+/// One job uses the block for itself: 1,024 replicas of `K_20` run as 16
+/// replica words. Sixteen times the reads must cost less than four times the
+/// time.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn a_small_model_serves_1024_reads_from_one_block() {
+    let g = dense_weighted(20);
+    let run = |num_reads: usize, beta_range| {
+        let params = SampleParams {
+            num_reads,
+            num_sweeps: 2000,
+            sweeps_per_beta: 4,
+            beta_range,
+            ..SampleParams::default()
+        };
+        bench_one(
+            device(KernelKind::Msa),
+            &g,
+            &params,
+            KernelKind::Msa,
+            Some(MsaLane::I32),
+        )
+        .expect("runs")
+    };
+    for num_reads in [256, 1024] {
+        let (reads, _) = run(num_reads, Some((0.05, 0.05)));
+        assert_eq!(reads.len(), num_reads);
+        assert!(
+            distinct(&reads) >= num_reads / 2,
+            "{num_reads} reads: {} distinct",
+            distinct(&reads)
+        );
+    }
+    let _warm = run(64, None);
+    let narrow = run(64, None).1.kernel_ns;
+    let wide = run(1024, None).1.kernel_ns;
+    eprintln!("K_20: 64 reads {narrow} ns, 1024 reads {wide} ns");
+    assert!(
+        wide <= 4 * narrow,
+        "1024 reads take {wide} ns against {narrow} ns for 64"
+    );
+}
+
+/// A model that holds two words still serves 128 reads at most.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn a_large_model_keeps_its_two_word_cap() {
+    let n = 4000;
+    let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
+    let g = IsingGraph::new(vec![0.5; n], vec![-0.75; n], edges);
+    let params = SampleParams {
+        num_reads: 1024,
+        num_sweeps: 64,
+        ..SampleParams::default()
+    };
+    let reads = sample_ising(device(KernelKind::Msa), &g, &params, KernelKind::Msa).expect("runs");
+    let cap = usize::try_from(max_reads(
+        KernelKind::Msa,
+        device(KernelKind::Msa).msa_replica_words,
+    ))
+    .unwrap();
+    assert_eq!(reads.len(), cap);
+}
+
 /// Where msa loses its advantage over sa. Prints one line for each degree and
 /// asserts nothing: the benchmark page records the table.
 #[test]

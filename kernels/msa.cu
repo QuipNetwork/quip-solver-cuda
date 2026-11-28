@@ -495,7 +495,7 @@ __global__ void cuda_msa_self_feeding(
     const long long kt_min_beta = (__ldg(&neglog_table[NEGLOG_MASK]) + 1) / 2;
 #endif
 
-    // Thread-to-word mapping. `words` is a power of two (1, 2 or 4), so the
+    // Thread-to-word mapping. `words` is a power of two (up to 16), so the
     // word index is a mask of the thread id.
 #ifndef QUIP_MSA_WEIGHTED
     const int w = tid & (words - 1);

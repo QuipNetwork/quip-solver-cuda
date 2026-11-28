@@ -124,8 +124,9 @@ The unit kernel uses couplings and fields by sign. Consensus problems have
 `J` in {-1, 1} and `h` in {-1, 0, 1}, which it represents exactly.
 Other supported whole-milli models use the weighted kernel at their own scale.
 The miner refuses any model that exceeds the coefficient or local field bounds.
-A spin with more than 20 neighbors cannot run on either MSA kernel.
-The miner rejects such a job as `TooLarge`.
+The unit kernel takes spins of at most 20 neighbors, and a denser unit model
+runs on the weighted kernel. A spin with more than 60 neighbors cannot run on
+either MSA kernel. The miner rejects such a job as `TooLarge`.
 
 Node capacity comes from the device. The spin state uses `dynamic shared memory`,
 so the ceiling is the opt-in shared memory per block less 8720 bytes, divided
@@ -139,6 +140,13 @@ word carries 64 replicas. Turing is the case this serves. A 4577-spin topology
 needs 73232 bytes at two words and 36616 at one, under a 64 KB ceiling. The
 miner then pins reads at the resolved count, so no job asks for more than the
 device holds.
+
+A weighted job that a library caller runs through `sample_ising` or `bench_one`
+sizes its replica words by the model. It runs the smallest power of two of
+64-lane words that holds its reads, up to 16 words (1,024 reads) where the
+shared memory holds the model at that count. A model of at most 723 spins
+holds 16 words on a 99 KB part. The identity and the binaries still state the
+count for the largest model, so mining and leases do not change.
 
 Two host-side changes came with it and apply to `quip-cuda-sa` too:
 

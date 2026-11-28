@@ -193,6 +193,23 @@ fn algo_limits(kernel: KernelKind, msa_replica_words: usize) -> AlgoLimits {
     }
 }
 
+/// Most reads one job of `nodes` spins gets from a session of its own. A
+/// weighted msa job sizes its replica words by the model, up to
+/// `MSA_SESSION_MAX_WORDS`. Every other job has the cap of [`max_reads`].
+fn job_max_reads(
+    device: &CudaDevice,
+    kernel: KernelKind,
+    path: CoefficientPath,
+    nodes: usize,
+) -> usize {
+    let cap = algo_limits(kernel, device.msa_replica_words).max_reads;
+    if kernel != KernelKind::Msa || path != CoefficientPath::Wide {
+        return cap;
+    }
+    capacity::msa_session_words(device.msa_dynamic_shared_bytes, nodes, usize::MAX)
+        .map_or(cap, |words| words * capacity::MSA_LANES)
+}
+
 /// Backend-facing read cap for `Sampler::max_reads`. `max_nodes` is not here:
 /// it is resolved per process from `--max-nodes` and the device, then carried
 /// on [`crate::cuda_device::CudaDevice::max_nodes`] and reported through
@@ -528,9 +545,10 @@ fn build_msa_state(
             "msa: topology max degree {max_deg} exceeds the kernel's {max_degree}-neighbour budget"
         )));
     }
-    // One 64-lane word per 64 reads. `reads_per_nonce` is already capped at
-    // `MSA_MAX_READS`, so this is 1 or 2: a power of two, which the kernel's
-    // thread-to-word mask requires.
+    // One 64-lane word per 64 reads. The caller capped `reads_per_nonce` at
+    // 64 times a power of two, so this is a power of two, which the kernel's
+    // thread-to-word mask requires: 1 or 2 on the unit kernel, up to
+    // `MSA_SESSION_MAX_WORDS` on the weighted ones.
     let words = reads_per_nonce
         .div_ceil(capacity::MSA_LANES)
         .next_power_of_two();
@@ -1635,8 +1653,11 @@ pub fn sample_one(
             .collect());
     }
 
-    let limits = algo_limits(kernel, device.msa_replica_words);
-    let reads_per_nonce = params.num_reads.max(1).min(limits.max_reads);
+    let reads_per_nonce =
+        params
+            .num_reads
+            .max(1)
+            .min(job_max_reads(device, kernel, plan.path, graph.h.len()));
     let (beta, sweeps_per_beta) = build_beta_schedule(
         graph,
         params.num_sweeps,
@@ -1780,8 +1801,11 @@ pub fn bench_one(
             .collect();
         return Ok((empty, DeviceTimings::default()));
     }
-    let limits = algo_limits(kernel, device.msa_replica_words);
-    let reads_per_nonce = params.num_reads.max(1).min(limits.max_reads);
+    let reads_per_nonce =
+        params
+            .num_reads
+            .max(1)
+            .min(job_max_reads(device, kernel, plan.path, graph.h.len()));
     let (beta, sweeps_per_beta) = build_beta_schedule(
         graph,
         params.num_sweeps,
