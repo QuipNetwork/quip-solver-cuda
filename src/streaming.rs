@@ -110,6 +110,7 @@ pub fn stall_cutoff(longest_gap: Duration) -> Duration {
 /// widen it with `usize::from` rather than the reverse.
 const SLOTS_PER_NONCE: u8 = 3;
 const SLOT_READY: i32 = 1;
+const SLOT_ACTIVE: i32 = 2;
 const SLOT_COMPLETE: i32 = 3;
 
 /// Narrow a host-side size to the kernel's `int` ABI.
@@ -1842,12 +1843,53 @@ pub fn bench_one(
     ))
 }
 
-/// The job a nonce is currently annealing, the device slot holding it, and
-/// when it was handed to the kernel (for `device_access_time_us`).
+/// The job a nonce is currently annealing, the device slot holding it, when
+/// the host admitted it, and when the kernel was first seen to hold it.
+///
+/// `device_access_time_us` counts from `kernel_started`, so it leaves out the
+/// time a job waits for the launch or for the model ahead of it (QUI-2554).
 struct ActiveSlot {
     slot: u8,
     job: StreamJob,
-    started: Instant,
+    admitted: Instant,
+    /// The first ctrl poll that showed this slot `SLOT_ACTIVE`. For a slot
+    /// first seen `SLOT_COMPLETE`, the poll before that one.
+    kernel_started: Option<Instant>,
+}
+
+impl ActiveSlot {
+    fn new(slot: u8, job: StreamJob) -> Self {
+        Self {
+            slot,
+            job,
+            admitted: Instant::now(),
+            kernel_started: None,
+        }
+    }
+
+    /// Record the ctrl `state` this slot showed at `polled`. `previous_poll`
+    /// is the poll before it, the latest moment the kernel is known not to
+    /// have started a slot that is first seen complete.
+    fn observe(&mut self, state: i32, polled: Instant, previous_poll: Instant) {
+        if self.kernel_started.is_some() {
+            return;
+        }
+        self.kernel_started = match state {
+            SLOT_ACTIVE => Some(polled),
+            SLOT_COMPLETE => Some(previous_poll.max(self.admitted)),
+            _ => None,
+        };
+    }
+
+    /// Time on the device and time queued before it, for a slot seen complete
+    /// at `completed`. The resolution of both is the poll interval.
+    fn device_and_queue(&self, completed: Instant) -> (Duration, Duration) {
+        let started = self.kernel_started.unwrap_or(self.admitted);
+        (
+            completed.saturating_duration_since(started),
+            started.saturating_duration_since(self.admitted),
+        )
+    }
 }
 
 /// Per-nonce ACTIVE/NEXT slot bookkeeping. Port of `GPU/slot_rotation.py`.
@@ -1902,11 +1944,7 @@ impl SlotState {
     }
 
     fn assign_active(&mut self, slot: u8, job: StreamJob) {
-        self.active = Some(ActiveSlot {
-            slot,
-            job,
-            started: Instant::now(),
-        });
+        self.active = Some(ActiveSlot::new(slot, job));
     }
 
     fn assign_next(&mut self, slot: u8, job: StreamJob) {
@@ -1917,11 +1955,10 @@ impl SlotState {
     /// Returns the retired job, or `None` if this nonce was already idle.
     fn rotate_on_completion(&mut self) -> Option<ActiveSlot> {
         let done = self.active.take()?;
-        self.active = self.next.take().map(|(slot, job)| ActiveSlot {
-            slot,
-            job,
-            started: Instant::now(),
-        });
+        self.active = self
+            .next
+            .take()
+            .map(|(slot, job)| ActiveSlot::new(slot, job));
         Some(done)
     }
 
@@ -2010,14 +2047,22 @@ fn send_reject(out: &Sender<StreamResult>, job: StreamJob, err: WireSampleError)
 fn emit_completion(
     out: &Sender<StreamResult>,
     done: ActiveSlot,
+    completed: Instant,
     reads: Result<Vec<Vec<i8>>, SampleError>,
     budget: &mut DriverBudget,
 ) -> bool {
+    let (device, queue) = done.device_and_queue(completed);
     // Saturating rather than wrapping: a residency that overflows `u64`
     // microseconds (~584,000 years) should report "immeasurably long", not a
     // small number.
-    let device_access_time_us =
-        u64::try_from(done.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let device_access_time_us = u64::try_from(device.as_micros()).unwrap_or(u64::MAX);
+    // Queue time is for debugging, not a production metric, so it goes to the
+    // log and not to the result.
+    tracing::debug!(
+        queue_us = u64::try_from(queue.as_micros()).unwrap_or(u64::MAX),
+        device_us = device_access_time_us,
+        "stream job timing"
+    );
     let reads = match reads {
         Ok(reads) => reads,
         Err(e) => {
@@ -2297,11 +2342,14 @@ fn scan_completions(
     slots: &mut [SlotState],
     out: &Sender<StreamResult>,
     budget: &mut DriverBudget,
+    previous_poll: &mut Instant,
 ) -> Result<Scan, SampleError> {
     let polled = budget.mark();
     let ctrl = sess.poll_ctrl();
     budget.charge(Bucket::Poll, polled);
     let ctrl = ctrl?;
+    let seen = Instant::now();
+    let before = std::mem::replace(previous_poll, seen);
     let mut scan = Scan {
         progressed: false,
         output_closed: false,
@@ -2310,11 +2358,12 @@ fn scan_completions(
         // `active` carries the slot index only when a job occupies it, so
         // there is no idle sentinel to cast and `idx` cannot wrap into
         // another nonce's ctrl word.
-        let Some(active) = slot.active.as_ref() else {
+        let Some(active) = slot.active.as_mut() else {
             continue;
         };
         let active_slot = usize::from(active.slot);
         let idx = nonce_id * CTRL_STRIDE + active_slot;
+        active.observe(ctrl[idx], seen, before);
         if ctrl[idx] != SLOT_COMPLETE {
             continue;
         }
@@ -2327,7 +2376,7 @@ fn scan_completions(
             continue;
         };
         budget.record_completions(1);
-        if !emit_completion(out, done, reads, budget) {
+        if !emit_completion(out, done, seen, reads, budget) {
             scan.output_closed = true;
         }
     }
@@ -2354,6 +2403,9 @@ fn pump_session(
     // mid-flight.
     let mut last_completion = Instant::now();
     let mut longest_gap = Duration::ZERO;
+    // The ctrl poll before the current one, for the device clock of a slot
+    // that completes between two polls.
+    let mut previous_poll = Instant::now();
     loop {
         ctx.budget.maybe_report();
         // Yielding ends the session rather than pausing inside it. The
@@ -2451,7 +2503,7 @@ fn pump_session(
                 break;
             }
         }
-        let scan = match scan_completions(sess, slots, feed.out, ctx.budget) {
+        let scan = match scan_completions(sess, slots, feed.out, ctx.budget, &mut previous_poll) {
             Ok(scan) => scan,
             Err(e) => {
                 // The ctrl mailbox is what tells us a slot finished, so once
@@ -2913,6 +2965,55 @@ mod tests {
         // n=9 reaches into the second byte for exactly one bit.
         let spins = unpack_spins(&[0b0000_0000, 0b0000_0001], 9);
         assert_eq!(spins, vec![1, 1, 1, 1, 1, 1, 1, 1, -1]);
+    }
+
+    fn admitted_at(admitted: Instant) -> ActiveSlot {
+        ActiveSlot {
+            slot: 0,
+            job: job(1),
+            admitted,
+            kernel_started: None,
+        }
+    }
+
+    #[test]
+    fn the_device_clock_starts_at_the_first_active_poll() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut s = admitted_at(at(0));
+        s.observe(SLOT_READY, at(10), at(5));
+        assert_eq!(s.kernel_started, None);
+        s.observe(SLOT_ACTIVE, at(20), at(10));
+        s.observe(SLOT_ACTIVE, at(30), at(20));
+        assert_eq!(s.kernel_started, Some(at(20)));
+        assert_eq!(
+            s.device_and_queue(at(50)),
+            (Duration::from_millis(30), Duration::from_millis(20))
+        );
+    }
+
+    #[test]
+    fn a_slot_never_seen_active_starts_at_the_previous_poll() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut s = admitted_at(at(0));
+        s.observe(SLOT_COMPLETE, at(40), at(25));
+        assert_eq!(
+            s.device_and_queue(at(40)),
+            (Duration::from_millis(15), Duration::from_millis(25))
+        );
+    }
+
+    #[test]
+    fn the_previous_poll_never_precedes_admission() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut s = admitted_at(at(30));
+        s.observe(SLOT_COMPLETE, at(40), at(25));
+        assert_eq!(
+            s.device_and_queue(at(40)),
+            (Duration::from_millis(10), Duration::ZERO)
+        );
     }
 
     #[test]
