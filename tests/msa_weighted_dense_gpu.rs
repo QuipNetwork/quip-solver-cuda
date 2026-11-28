@@ -175,15 +175,27 @@ fn weighted_dense_kernel_time_is_at_most_sa() {
     assert!(msa <= sa, "msa {msa} ns is slower than sa {sa} ns");
 }
 
+/// Each run of 8 reads is one byte of a replica word, the smallest unit a
+/// thread owns. Every such byte must hold a read at `expected`, so a broken
+/// chunk, half word or word cannot hide behind one good lane.
+fn assert_every_chunk_reaches(reads: &[SamplerResult], expected: i64, context: &str) {
+    for (chunk, eight) in reads.chunks(8).enumerate() {
+        assert!(
+            eight.iter().any(|r| r.energy_milli == expected),
+            "{context}: no read of byte {chunk} is at {expected}"
+        );
+    }
+}
+
 /// A ring of `ring` spins has two colour classes of `ring / 2`. The last spin
 /// joins spins 0 and 1, so it is alone in a third class. At 64 reads the
-/// classes of 20 and 64 take the byte mode at 1 and 2 bytes, the class of 200
-/// takes whole words, and the single spin takes the lane mode.
+/// classes of 20, 64 and 100 take the byte mode at 1, 2 and 4 bytes, the
+/// class of 200 takes whole words, and the single spin takes the lane mode.
 #[test]
 #[serial]
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
 fn weighted_class_sizes_of_every_layout_reach_the_aligned_ground_state() {
-    for ring in [40, 128, 400] {
+    for ring in [40, 128, 200, 400] {
         let mut edges: Vec<(usize, usize)> = (0..ring).map(|i| (i, (i + 1) % ring)).collect();
         edges.extend([(ring, 0), (ring, 1)]);
         let w = [0.25, 0.5, 0.75, 1.0, 1.25, 1.75];
@@ -200,10 +212,10 @@ fn weighted_class_sizes_of_every_layout_reach_the_aligned_ground_state() {
                     Some(lane),
                 )
                 .expect("mixed classes");
-                assert_eq!(
-                    reads.iter().map(|r| r.energy_milli).min().unwrap(),
+                assert_every_chunk_reaches(
+                    &reads,
                     expected,
-                    "ring {ring}, {lane:?}, {num_reads} reads"
+                    &format!("ring {ring}, {lane:?}, {num_reads} reads"),
                 );
             }
         }
@@ -239,10 +251,10 @@ fn weighted_wide_fields_reach_the_aligned_ground_state() {
                     Some(lane),
                 )
                 .expect("wide fields");
-                assert_eq!(
-                    reads.iter().map(|r| r.energy_milli).min().unwrap(),
+                assert_every_chunk_reaches(
+                    &reads,
                     expected,
-                    "scale {scale}, {lane:?}, {num_reads} reads"
+                    &format!("scale {scale}, {lane:?}, {num_reads} reads"),
                 );
             }
         }
