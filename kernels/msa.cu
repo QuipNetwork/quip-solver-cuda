@@ -20,6 +20,10 @@
 // word, read from a per-rung threshold row at a random per-sweep offset. A
 // field h_i in {-1, 0, +1} is one more bond to a spin pinned at +1.
 //
+// The shared draw is the unit build's. Replicas that share every draw merge
+// onto one trajectory on a small model (QUI-2554), so the weighted build
+// draws once for each lane of each word.
+//
 // Preconditions the host enforces (streaming::build_msa_state): every spin
 // has at most MSA_MAX_DEG neighbours. The unit build reads couplings and
 // fields by sign, and the host sends it unit models only. Weighted builds
@@ -118,6 +122,12 @@ __device__ __forceinline__ u64 splitmix64(u64 x) {
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
     return x ^ (x >> 31);
+}
+
+// Draw word `group` of a spin update. `base` hashes slot, rung, sweep and
+// spin, so a draw does not depend on which thread computes it.
+__device__ __forceinline__ u64 lane_draw(u64 base, int group) {
+    return splitmix64(base ^ ((u64)(group + 1) * 0x9E3779B97F4A7C15ull));
 }
 
 // Carry-save adder: (h, l) = a + b + c per lane.
@@ -399,18 +409,15 @@ __global__ void cuda_msa_self_feeding(
                         for (int q = 0; q < MSA_MAX_DEG; ++q) {
                             sw[q] = state[nb[q] * words + w];
                         }
-                        const u64 draw = splitmix64(
+                        const u64 base = splitmix64(
                             slot_seed ^ ((u64)beta_idx << 40)
                             ^ ((u64)sweep << 20) ^ (u64)var);
-#ifdef QUIP_MSA_LANE_I32
-                        const long long bound = __ldg(&neglog_table[draw & NEGLOG_MASK]);
-#else
-                        // 23 bits keep k + 0.5f exact,
-                        // so u never reaches 1.0f.
-                        const float u = ((float)(draw >> 41) + 0.5f) * 1.1920929e-7f;
-#endif
                         u64 accept = 0ull;
+                        u64 d = 0ull;
                         for (int lane = 0; lane < 64; ++lane) {
+                            // Lane index over every word of the spin: each
+                            // replica has its own draw.
+                            const int L = w * 64 + lane;
                             int field = h;
                             #pragma unroll
                             for (int q = 0; q < MSA_MAX_DEG; ++q) {
@@ -419,9 +426,19 @@ __global__ void cuda_msa_self_feeding(
                             }
                             const int de = ((bi >> lane) & 1ull) ? 2 * field : -2 * field;
 #ifdef QUIP_MSA_LANE_I32
+                            // Four 16-bit table indexes per draw word.
+                            if ((L & 3) == 0) d = lane_draw(base, L >> 2);
+                            const long long bound = __ldg(
+                                &neglog_table[(d >> (16 * (L & 3))) & NEGLOG_MASK]);
                             const bool ok = de <= 0
                                 || (de <= rung_cut && (long long)de * rung_beta < bound);
 #else
+                            // Two draws per draw word. 23 bits keep k + 0.5f
+                            // exact, so u never reaches 1.0f.
+                            if ((L & 1) == 0) d = lane_draw(base, L >> 1);
+                            const float u =
+                                ((float)((d >> (32 * (L & 1) + 9)) & 0x7fffffull) + 0.5f)
+                                * 1.1920929e-7f;
                             const bool ok = de <= 0 || u < __expf(-beta * (float)de);
 #endif
                             accept |= (u64)ok << lane;
