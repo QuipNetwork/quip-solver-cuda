@@ -59,9 +59,9 @@ The local field bound is the largest of these sums.
   The wide kernel cannot accept a move whose Metropolis probability is below about 7.6e-6.
 - **Gibbs:** accepts models whose absolute coefficients are at most 127 times the model's GCD step.
   Gibbs refuses models that need a wide path.
-- **MSA:** accepts models of degree at most 20.
-  Models with `h` in {-1, 0, 1} and `J` in {-1, 1} use the unit-weight kernel.
-  Other models use the weighted kernel at the model's GCD step.
+- **MSA:** accepts models of degree at most 60.
+  Unit models of degree at most 20 use the unit-weight kernel.
+  All other models use the weighted kernel at the model's GCD step.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
   The default weighted lane is I32. F32 is also available.
   See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md).

@@ -279,7 +279,7 @@ pub fn cuda_msa_identity(max_nodes: usize, max_reads: u32) -> BackendIdentity {
         // Other models run the weighted kernel at the model's own scale, up to a
         // local field of 2^24 - 1 milli at scale 1, the worst case.
         limits: ModelLimits {
-            max_degree: Some(u32::try_from(capacity::MSA_MAX_DEGREE).unwrap_or(u32::MAX)),
+            max_degree: Some(u32::try_from(capacity::MSA_WEIGHTED_MAX_DEGREE).unwrap_or(u32::MAX)),
             max_local_field_milli: Some(
                 u32::try_from(coefficients::MSA_WEIGHTED_MAX_FIELD).unwrap_or(u32::MAX),
             ),

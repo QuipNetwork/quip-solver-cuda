@@ -187,8 +187,8 @@ fn weighted_msa_requires_an_msa_device_open() {
 #[test]
 #[serial]
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn msa_refuses_k22_on_unit_and_weighted_paths() {
-    let graph = complete_pm1(22);
+fn msa_refuses_k62_on_every_path() {
+    let graph = complete_pm1(62);
     for lane in [None, Some(MsaLane::I32), Some(MsaLane::F32)] {
         let err = bench_one(
             device(KernelKind::Msa),
@@ -200,7 +200,7 @@ fn msa_refuses_k22_on_unit_and_weighted_paths() {
         .unwrap_err();
         assert!(matches!(err, SampleError::Unsupported(_)), "{err}");
         assert!(
-            err.to_string().contains("21") && err.to_string().contains("20-neighbour"),
+            err.to_string().contains("61") && err.to_string().contains("60-neighbour"),
             "{err}"
         );
     }

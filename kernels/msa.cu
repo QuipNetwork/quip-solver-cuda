@@ -88,8 +88,9 @@
 // is a mask.
 #define MSA_ROW       8192
 #define MSA_ROW_MASK  (MSA_ROW - 1)
-// Neighbours prefetched and counted per spin: Zephyr's degree bound. The
-// host refuses a denser topology (capacity::MSA_MAX_DEGREE mirrors this).
+// Neighbours prefetched and counted per spin in the unit build: Zephyr's
+// degree bound (capacity::MSA_MAX_DEGREE mirrors this). The host sends a
+// denser model to a weighted build, which takes any degree.
 #define MSA_MAX_DEG   20
 
 // Coefficient width. The default build is the unit-weight kernel every

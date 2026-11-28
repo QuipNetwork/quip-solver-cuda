@@ -192,10 +192,15 @@ pub fn msa_max_reads(words: usize) -> usize {
 /// launch as the block size.
 pub const MSA_THREADS_PER_NONCE: u32 = 256;
 
-/// Neighbours per spin the msa kernel unrolls (`MSA_MAX_DEG` in
-/// `kernels/msa.cu`). Zephyr's degree is 20. A denser topology is refused
-/// per job.
+/// Neighbours per spin the unit msa kernel unrolls (`MSA_MAX_DEG` in
+/// `kernels/msa.cu`). Zephyr's degree is 20. A denser unit model takes the
+/// weighted kernel.
 pub const MSA_MAX_DEGREE: usize = 20;
+
+/// Neighbours per spin the weighted msa kernels accept. The kernels have no
+/// compile-time bound: above this degree msa loses its lead over sa, so a
+/// denser topology is refused per job.
+pub const MSA_WEIGHTED_MAX_DEGREE: usize = 60;
 
 /// Static `__shared__` members of the msa kernel: `s_active_slot` and
 /// `s_abort`, one `int` each (8 bytes of variables). The compiled function

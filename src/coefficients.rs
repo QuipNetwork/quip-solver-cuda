@@ -125,6 +125,19 @@ fn max_local_field(h: &[i64], j: &[i64], edges: &[(usize, usize)]) -> i64 {
     field.into_iter().max().unwrap_or(0)
 }
 
+/// Largest count of edges that name one node.
+fn max_degree(nodes: usize, edges: &[(usize, usize)]) -> usize {
+    let mut degree = vec![0usize; nodes];
+    for &(u, v) in edges {
+        for node in [u, v] {
+            if let Some(d) = degree.get_mut(node) {
+                *d += 1;
+            }
+        }
+    }
+    degree.into_iter().max().unwrap_or(0)
+}
+
 /// Classify one job for `kind`.
 ///
 /// `wide_max_nodes` is the device's node budget for wide SA or weighted MSA.
@@ -149,9 +162,13 @@ pub(crate) fn plan_with_unit(
     wide_max_nodes: usize,
 ) -> Result<(CoefficientPlan, bool), String> {
     let unit_mining = is_unit_mining(graph);
+    // The unit msa kernel unrolls `MSA_MAX_DEGREE` neighbours. A denser unit
+    // model takes the weighted checks below.
+    let dense_msa = kind == KernelKind::Msa
+        && max_degree(graph.h.len(), &graph.edges) > crate::capacity::MSA_MAX_DEGREE;
     // Unit Gibbs coefficients fit int8, and unit MSA uses its original kernel.
     // SA still needs its local-field bound, even with unit coefficients.
-    if kind != KernelKind::Sa && unit_mining {
+    if kind != KernelKind::Sa && unit_mining && !dense_msa {
         return Ok((
             CoefficientPlan {
                 path: CoefficientPath::Int8,
@@ -180,7 +197,7 @@ pub(crate) fn plan_with_unit(
         KernelKind::Msa => {
             let unit_h = h.iter().all(|v| matches!(v, -1000 | 0 | 1000));
             let unit_j = j.iter().all(|v| v.abs() == 1000);
-            if unit_h && unit_j {
+            if unit_h && unit_j && !dense_msa {
                 Ok(CoefficientPlan {
                     path: CoefficientPath::Int8,
                     scale_milli: 1000,
@@ -228,6 +245,31 @@ mod tests {
 
     fn graph(h: Vec<f64>, j: Vec<f64>, edges: Vec<(usize, usize)>) -> IsingGraph {
         IsingGraph::new(h, j, edges)
+    }
+
+    #[test]
+    fn a_unit_msa_model_above_degree_20_takes_the_weighted_path() {
+        let star = |leaves: usize| {
+            IsingGraph::new(
+                vec![0.0; leaves + 1],
+                vec![1.0; leaves],
+                (1..=leaves).map(|i| (0, i)).collect(),
+            )
+        };
+        let (plan, unit) = plan_with_unit(KernelKind::Msa, &star(20), 5000).unwrap();
+        assert_eq!(
+            (plan.path, plan.scale_milli, unit),
+            (CoefficientPath::Int8, 1000, true)
+        );
+        let (plan, unit) = plan_with_unit(KernelKind::Msa, &star(21), 5000).unwrap();
+        assert_eq!(
+            (plan.path, plan.scale_milli, unit),
+            (CoefficientPath::Wide, 1000, true)
+        );
+        assert!(
+            plan_with_unit(KernelKind::Msa, &star(21), 0).is_err(),
+            "no weighted path, no plan"
+        );
     }
 
     /// `K_n` with all J = +1 and every h = `h`.

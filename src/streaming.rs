@@ -510,21 +510,22 @@ impl AlgoState {
 /// Device buffers for the multi-spin kernel: the colour classes plus the
 /// dynamic shared-memory footprint the launch asks for.
 ///
-/// The kernel unrolls a fixed neighbour budget (`MSA_MAX_DEG` in
-/// `kernels/msa.cu`). A denser topology cannot run on it and is refused per
-/// job as `Unsupported`. This maps to `Capacity` on the wire: permanent
-/// for this graph, harmless to the session.
+/// `max_degree` is the neighbour budget of the kernel that runs the state:
+/// `MSA_MAX_DEGREE` for the unit kernel, `MSA_WEIGHTED_MAX_DEGREE` for the
+/// weighted ones. A denser topology is refused per job as `Unsupported`.
+/// This maps to `Capacity` on the wire: permanent for this graph, harmless
+/// to the session.
 fn build_msa_state(
     device: &CudaDevice,
     stream: &Arc<CudaStream>,
     topology: &SelfFeedingTopology,
     reads_per_nonce: usize,
+    max_degree: usize,
 ) -> Result<MsaState, SampleError> {
     let max_deg = topology.max_degree();
-    if max_deg > capacity::MSA_MAX_DEGREE {
+    if max_deg > max_degree {
         return Err(SampleError::Unsupported(format!(
-            "msa: topology max degree {max_deg} exceeds the kernel's {}-neighbour budget",
-            capacity::MSA_MAX_DEGREE
+            "msa: topology max degree {max_deg} exceeds the kernel's {max_degree}-neighbour budget"
         )));
     }
     // One 64-lane word per 64 reads. `reads_per_nonce` is already capped at
@@ -596,7 +597,13 @@ fn build_msa_weighted_state(
             "weighted MSA requires an MSA device open".into(),
         ));
     }
-    let msa = build_msa_state(device, stream, topology, reads_per_nonce)?;
+    let msa = build_msa_state(
+        device,
+        stream,
+        topology,
+        reads_per_nonce,
+        capacity::MSA_WEIGHTED_MAX_DEGREE,
+    )?;
     let (d_beta_fixed, d_delta_cut, d_neglog) = match lane {
         MsaLane::I32 => (
             Some(stream.alloc_zeros::<i64>(max_num_betas.max(1))?),
@@ -647,9 +654,14 @@ fn build_algo_state(
 ) -> Result<AlgoState, SampleError> {
     let limits = algo_limits(kernel, device.msa_replica_words);
     match kernel {
-        KernelKind::Msa => {
-            build_msa_state(device, stream, topology, reads_per_nonce).map(AlgoState::Msa)
-        }
+        KernelKind::Msa => build_msa_state(
+            device,
+            stream,
+            topology,
+            reads_per_nonce,
+            capacity::MSA_MAX_DEGREE,
+        )
+        .map(AlgoState::Msa),
         KernelKind::Sa => {
             let total_threads = num_nonces * 256;
             Ok(AlgoState::Sa {
@@ -1575,7 +1587,7 @@ pub(crate) fn bench_plan(
 ///   permanent for this session — the ceiling is fixed at open, so the
 ///   caller should reject the job rather than retry it.
 /// - [`SampleError::Unsupported`] if the chosen kernel cannot run this
-///   graph: for msa, a spin with more than `capacity::MSA_MAX_DEGREE`
+///   graph: for msa, a spin with more than `capacity::MSA_WEIGHTED_MAX_DEGREE`
 ///   neighbours. Permanent for this graph.
 /// - [`SampleError::KernelTimeout`] if the kernel has not marked slot 0
 ///   COMPLETE within 120 seconds of launch.

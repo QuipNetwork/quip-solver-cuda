@@ -3,6 +3,7 @@
 
 use quip_protocol::scoring::energy_milli;
 use quip_solver_cuda::cuda_device::{CudaDevice, MsaLane};
+use quip_solver_cuda::sampler::{sample_ising, SampleError};
 use quip_solver_cuda::streaming::{bench_one, max_reads};
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams, SamplerResult};
 use serial_test::serial;
@@ -278,6 +279,57 @@ fn weighted_isolated_spin_and_odd_read_count() {
     }
 }
 
+/// QUI-2554 finding 7: at a raised cap, 128 of 128 reads were one state above
+/// the optimum that sa finds. `K_40` has degree 39 and `K_61` has degree 60.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_dense_models_up_to_degree_60_match_sa() {
+    let params = anneal(64, 2000);
+    for n in [40, 61] {
+        let g = dense_weighted(n);
+        let best = |kind| {
+            sample_ising(device(kind), &g, &params, kind)
+                .expect("solves")
+                .iter()
+                .map(|r| r.energy_milli)
+                .min()
+                .unwrap()
+        };
+        assert!(
+            best(KernelKind::Msa) <= best(KernelKind::Sa),
+            "K_{n}: msa is above sa"
+        );
+    }
+}
+
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn degree_60_runs_and_degree_61_is_refused() {
+    let params = SampleParams {
+        num_reads: 8,
+        num_sweeps: 64,
+        ..SampleParams::default()
+    };
+    let star = |leaves: usize| {
+        IsingGraph::new(
+            vec![0.0; leaves + 1],
+            vec![0.5; leaves],
+            (1..=leaves).map(|i| (0, i)).collect(),
+        )
+    };
+    sample_ising(device(KernelKind::Msa), &star(60), &params, KernelKind::Msa)
+        .expect("degree 60 runs");
+    let err =
+        sample_ising(device(KernelKind::Msa), &star(61), &params, KernelKind::Msa).unwrap_err();
+    assert!(matches!(err, SampleError::Unsupported(_)), "{err}");
+    assert!(
+        err.to_string().contains("max degree 61") && err.to_string().contains("60-neighbour"),
+        "{err}"
+    );
+}
+
 /// Where msa loses its advantage over sa. Prints one line for each degree and
 /// asserts nothing: the benchmark page records the table.
 #[test]
@@ -285,7 +337,7 @@ fn weighted_isolated_spin_and_odd_read_count() {
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
 fn print_kernel_time_by_degree() {
     let params = anneal(64, 2000);
-    for n in [6, 11, 21] {
+    for n in [6, 11, 16, 18, 21, 31, 41, 51, 61] {
         let g = dense_weighted(n);
         let time = |kind, lane| {
             (0..3)
