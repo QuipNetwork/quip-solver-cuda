@@ -157,10 +157,18 @@ __device__ __forceinline__ u64 splitmix64(u64 x) {
 }
 
 #ifdef QUIP_MSA_WEIGHTED
-// Draw word `group` of a spin update. `base` hashes slot, rung, sweep and
-// spin, so a draw does not depend on which thread computes it.
-__device__ __forceinline__ u64 lane_draw(u64 base, int group) {
-    return splitmix64(base ^ ((u64)(group + 1) * 0x9E3779B97F4A7C15ull));
+// Next draw word of a thread: one step of xorshift128+ (Vigna, 2014) on the
+// thread's own state. The model loop seeds the state from the slot seed
+// through splitmix64, so a seed repeats its reads on one build. The reads
+// depend on which thread updates which lanes: they change with the block
+// size and with the layout of a class.
+__device__ __forceinline__ u64 lane_draw(u64 &s0, u64 &s1) {
+    u64 x = s0;
+    const u64 y = s1;
+    s0 = y;
+    x ^= x << 23;
+    s1 = x ^ y ^ (x >> 17) ^ (y >> 26);
+    return s1 + y;
 }
 
 #ifdef QUIP_MSA_LANE_I32
@@ -221,11 +229,10 @@ __device__ __forceinline__ void msa_add_bond(
 }
 
 // Accept bits of the first nl lanes of a 32-lane half word, from the bond
-// weights in `acc`. Lane W * m + r is field m of register r, and `first` is
-// the lane of the spin that lane 0 here is. `table` is constant at every
-// call, so each rung mode gets its own loop.
+// weights in `acc`. Lane W * m + r is field m of register r. `table` is
+// constant at every call, so each rung mode gets its own loop.
 __device__ __forceinline__ unsigned int msa_decide(
-    const unsigned int* acc, const int W, int nl, int a, u64 base, int first,
+    const unsigned int* acc, const int W, int nl, int a, u64 &draw0, u64 &draw1,
     const bool table, MSA_RUNG_PARAMS
 ) {
     const unsigned int field = W == 8 ? 0xffu : W == 16 ? 0xffffu : 0xffffffffu;
@@ -235,7 +242,7 @@ __device__ __forceinline__ unsigned int msa_decide(
         for (int r = 0; r < W; r += MSA_DRAW_LANES) {
             const int l = W * m + r;
             if (l < nl) {
-                const u64 d = lane_draw(base, (first + l) >> MSA_DRAW_SHIFT);
+                const u64 d = lane_draw(draw0, draw1);
                 unsigned int group = 0u;
                 #pragma unroll
                 for (int s = 0; s < MSA_DRAW_LANES; ++s) {
@@ -264,7 +271,7 @@ __device__ __forceinline__ unsigned int msa_decide(
 __device__ __forceinline__ u64 msa_flips(
     const int W, const u64* state, int words, int ww, int shift, int lanes, u64 bi, int h,
     const int* __restrict__ csr_col_ind, const msa_coef_t* __restrict__ my_J,
-    int pstart, int pend, int idle, u64 base, MSA_RUNG_PARAMS
+    int pstart, int pend, int idle, u64 &draw0, u64 &draw1, MSA_RUNG_PARAMS
 ) {
     const unsigned int ones = W == 8 ? 0x01010101u : W == 16 ? 0x00010001u : 1u;
     // The first MSA_MAX_DEG neighbours stay in registers for both halves.
@@ -293,7 +300,6 @@ __device__ __forceinline__ u64 msa_flips(
         a += abs(__ldg(&my_J[p]));
     }
     const u64 hu = bi ^ (h < 0 ? ~0ull : 0ull);
-    const int first = ww * 64 + shift;
     u64 accept = 0ull;
     for (int half = 0; half * 32 < lanes; ++half) {
         unsigned int acc[32];
@@ -314,8 +320,8 @@ __device__ __forceinline__ u64 msa_flips(
         }
         const int nl = min(lanes - 32 * half, 32);
         const unsigned int ok = MSA_RUNG_TABLE
-            ? msa_decide(acc, W, nl, a, base, first + 32 * half, true, MSA_RUNG_ARGS)
-            : msa_decide(acc, W, nl, a, base, first + 32 * half, false, MSA_RUNG_ARGS);
+            ? msa_decide(acc, W, nl, a, draw0, draw1, true, MSA_RUNG_ARGS)
+            : msa_decide(acc, W, nl, a, draw0, draw1, false, MSA_RUNG_ARGS);
         accept |= (u64)ok << (32 * half);
     }
     return accept;
@@ -524,6 +530,12 @@ __global__ void cuda_msa_self_feeding(
         if (rng == 0) rng = 0xdeadbeefcafef00dull;
 
 #ifdef QUIP_MSA_WEIGHTED
+        // Draw stream of this thread, apart from the stream that sets the
+        // initial state. splitmix64 is a bijection and maps zero to a value
+        // that is not zero, so the two words are never both zero.
+        u64 draw0 = splitmix64(rng);
+        u64 draw1 = splitmix64(draw0);
+
         // Largest |h| + sum |J| of a spin. It bounds every flip cost, so it
         // sets the lane width and the length of the threshold table.
         int* fmax_shared = (int*)cut;
@@ -640,7 +652,6 @@ __global__ void cuda_msa_self_feeding(
                             const int wi = warp >> 1;
                             const int ww = wi & (words - 1);
                             const int var = __ldg(&color_nodes[start + (wi >> word_shift)]);
-                            const int lane = half * 32 + l32;
                             unsigned int* own = (unsigned int*)state
                                 + ((size_t)(var * words + ww) * 2 + half);
                             const unsigned int mine = (*own >> l32) & 1u;
@@ -656,13 +667,11 @@ __global__ void cuda_msa_self_feeding(
                                     >> l32;
                                 field += (sj & 1u) ? -J : J;
                             }
-                            const int L = ww * 64 + lane;
-                            const u64 d = lane_draw(
-                                splitmix64(slot_seed ^ ((u64)beta_idx << 40)
-                                           ^ ((u64)sweep << 20) ^ (u64)var),
-                                L >> MSA_DRAW_SHIFT);
+                            // One draw word for each thread: it uses the
+                            // top slot.
+                            const u64 d = lane_draw(draw0, draw1);
                             const bool ok = msa_lane_ok(
-                                mine ? field : -field, d, L & (MSA_DRAW_LANES - 1),
+                                mine ? field : -field, d, MSA_DRAW_LANES - 1,
                                 MSA_RUNG_TABLE, MSA_RUNG_ARGS) != 0u;
                             const unsigned int flips = __ballot_sync(0xffffffffu, ok);
                             if (l32 == 0) {
@@ -691,9 +700,6 @@ __global__ void cuda_msa_self_feeding(
                             const int h = __ldg(&my_h[var]);
                             const int pstart = __ldg(&csr_row_ptr[var]);
                             const int pend = __ldg(&csr_row_ptr[var + 1]);
-                            const u64 base = splitmix64(
-                                slot_seed ^ ((u64)beta_idx << 40)
-                                ^ ((u64)sweep << 20) ^ (u64)var);
                             // Other threads write the other bytes of this
                             // word, so read and write only these.
                             unsigned char* own = (unsigned char*)state
@@ -710,13 +716,13 @@ __global__ void cuda_msa_self_feeding(
                             u64 accept;
                             if (fmax < 256) {
                                 accept = msa_flips(8, state, words, ww, shift, lanes, bi, h,
-                                    csr_col_ind, my_J, pstart, pend, N, base, MSA_RUNG_ARGS);
+                                    csr_col_ind, my_J, pstart, pend, N, draw0, draw1, MSA_RUNG_ARGS);
                             } else if (fmax < 65536) {
                                 accept = msa_flips(16, state, words, ww, shift, lanes, bi, h,
-                                    csr_col_ind, my_J, pstart, pend, N, base, MSA_RUNG_ARGS);
+                                    csr_col_ind, my_J, pstart, pend, N, draw0, draw1, MSA_RUNG_ARGS);
                             } else {
                                 accept = msa_flips(32, state, words, ww, shift, lanes, bi, h,
-                                    csr_col_ind, my_J, pstart, pend, N, base, MSA_RUNG_ARGS);
+                                    csr_col_ind, my_J, pstart, pend, N, draw0, draw1, MSA_RUNG_ARGS);
                             }
                             const u64 next = bi ^ accept;
                             if (bytes == 8) {
