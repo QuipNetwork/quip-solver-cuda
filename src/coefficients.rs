@@ -125,14 +125,18 @@ fn max_local_field(h: &[i64], j: &[i64], edges: &[(usize, usize)]) -> i64 {
     field.into_iter().max().unwrap_or(0)
 }
 
-/// Largest count of edges that name one node.
+/// Largest neighbour count of a node, as `SelfFeedingTopology::build` counts
+/// it: an edge with an endpoint out of range adds nothing, and a self-loop
+/// adds one.
 fn max_degree(nodes: usize, edges: &[(usize, usize)]) -> usize {
     let mut degree = vec![0usize; nodes];
     for &(u, v) in edges {
-        for node in [u, v] {
-            if let Some(d) = degree.get_mut(node) {
-                *d += 1;
-            }
+        if u >= nodes || v >= nodes {
+            continue;
+        }
+        degree[u] += 1;
+        if u != v {
+            degree[v] += 1;
         }
     }
     degree.into_iter().max().unwrap_or(0)

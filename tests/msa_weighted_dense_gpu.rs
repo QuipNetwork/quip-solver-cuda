@@ -103,6 +103,10 @@ fn weighted_reads_stay_distinct_at_a_fixed_temperature() {
             )
             .expect("weighted dense model");
             assert_eq!(reads.len(), num_reads);
+            eprintln!(
+                "{lane:?} at {num_reads} reads: {} distinct states",
+                distinct(&reads)
+            );
             // Above three quarters: two replicas that share a draw, such as
             // the same lane of two words, leave half at most.
             assert!(
@@ -308,10 +312,9 @@ fn weighted_dense_models_up_to_degree_60_match_sa() {
                 .min()
                 .unwrap()
         };
-        assert!(
-            best(KernelKind::Msa) <= best(KernelKind::Sa),
-            "K_{n}: msa is above sa"
-        );
+        let (msa, sa) = (best(KernelKind::Msa), best(KernelKind::Sa));
+        eprintln!("K_{n}: best energy msa {msa}, sa {sa}");
+        assert!(msa <= sa, "K_{n}: msa {msa} is above sa {sa}");
     }
 }
 
@@ -405,7 +408,92 @@ fn a_large_model_keeps_its_two_word_cap() {
         device(KernelKind::Msa).msa_replica_words,
     ))
     .unwrap();
-    assert_eq!(reads.len(), cap);
+    // 128 on a 99 KB part. A part with more shared memory holds more words,
+    // but 4,000 spins at 16 words need 520 KB.
+    assert!(
+        reads.len() >= cap && reads.len() < 1024 && reads.len().is_multiple_of(64),
+        "{} reads",
+        reads.len()
+    );
+}
+
+/// Every replica word of a job above 128 reads anneals. A ring of 40 spins
+/// with the fields against it has the aligned ground state, and 200 reads
+/// leave the last word part used.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn every_word_of_a_many_read_job_reaches_the_ground_state() {
+    let ring = 40;
+    let edges: Vec<(usize, usize)> = (0..ring).map(|i| (i, (i + 1) % ring)).collect();
+    let w = [0.25, 0.5, 0.75, 1.0, 1.25, 1.75];
+    let j: Vec<f64> = (0..ring).map(|k| -w[(k * 5 + 1) % 6]).collect();
+    let g = IsingGraph::new(vec![0.5; ring], j, edges);
+    let expected = energy_milli(&vec![-1i8; ring], &g.h, &g.j, &g.edges);
+    for lane in [MsaLane::I32, MsaLane::F32] {
+        for num_reads in [200, 512, 1024] {
+            let (reads, _) = bench_one(
+                device(KernelKind::Msa),
+                &g,
+                &anneal(num_reads, 1024),
+                KernelKind::Msa,
+                Some(lane),
+            )
+            .expect("many reads");
+            assert_eq!(reads.len(), num_reads);
+            assert_every_chunk_reaches(&reads, expected, &format!("{lane:?}, {num_reads} reads"));
+        }
+    }
+}
+
+/// Byte mode on spins of more than 20 neighbours. Each side of `K_30,30` is
+/// one colour class of 30 spins, and every spin has 30 neighbours. The scale
+/// of 1 takes the 16-bit lanes and the scale of 200 the 32-bit lanes. The unit model takes the weighted kernel
+/// because its degree is above 20.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn dense_bipartite_models_reach_the_aligned_ground_state() {
+    let side = 30;
+    let edges: Vec<(usize, usize)> = (0..side)
+        .flat_map(|u| (side..2 * side).map(move |v| (u, v)))
+        .collect();
+    let w = [0.25, 0.5, 0.75, 1.0, 1.25, 1.75];
+    let jitter = [0.0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006];
+    for scale in [1.0, 200.0] {
+        let j: Vec<f64> = (0..edges.len())
+            .map(|k| -(w[(k * 5 + 1) % 6] * scale + jitter[k % 7]))
+            .collect();
+        let g = IsingGraph::new(vec![0.5 * scale; 2 * side], j, edges.clone());
+        let expected = energy_milli(&vec![-1i8; 2 * side], &g.h, &g.j, &g.edges);
+        for lane in [MsaLane::I32, MsaLane::F32] {
+            for num_reads in read_counts() {
+                let (reads, _) = bench_one(
+                    device(KernelKind::Msa),
+                    &g,
+                    &anneal(num_reads, 1024),
+                    KernelKind::Msa,
+                    Some(lane),
+                )
+                .expect("dense bipartite");
+                assert_every_chunk_reaches(
+                    &reads,
+                    expected,
+                    &format!("scale {scale}, {lane:?}, {num_reads} reads"),
+                );
+            }
+        }
+    }
+    let unit = IsingGraph::new(vec![1.0; 2 * side], vec![-1.0; edges.len()], edges);
+    let expected = energy_milli(&vec![-1i8; 2 * side], &unit.h, &unit.j, &unit.edges);
+    let reads = sample_ising(
+        device(KernelKind::Msa),
+        &unit,
+        &anneal(64, 1024),
+        KernelKind::Msa,
+    )
+    .expect("a unit model of degree 30");
+    assert_every_chunk_reaches(&reads, expected, "unit K_30,30");
 }
 
 /// Where msa loses its advantage over sa. Prints one line for each degree and

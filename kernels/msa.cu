@@ -24,11 +24,11 @@
 // onto one trajectory on a small model (QUI-2554), so the weighted build
 // draws once for each lane of each word.
 //
-// Preconditions the host enforces (streaming::build_msa_state): every spin
-// has at most MSA_MAX_DEG neighbours. The unit build reads couplings and
-// fields by sign, and the host sends it unit models only. Weighted builds
-// read them at full width, and the host bounds the local field at 2^24 - 1
-// scale units.
+// Preconditions the host enforces (streaming::build_msa_state): in the unit
+// build every spin has at most MSA_MAX_DEG neighbours. The unit build reads
+// couplings and fields by sign, and the host sends it unit models only.
+// Weighted builds read them at full width, and the host bounds the local
+// field at 2^24 - 1 scale units.
 //
 // Spins are updated one colour class at a time (the host's greedy colouring,
 // as gibbs.cu uses), so no two spins updated together interact. In the unit
@@ -90,7 +90,8 @@
 #define MSA_ROW_MASK  (MSA_ROW - 1)
 // Neighbours prefetched and counted per spin in the unit build: Zephyr's
 // degree bound (capacity::MSA_MAX_DEGREE mirrors this). The host sends a
-// denser model to a weighted build, which takes any degree.
+// denser model to a weighted build. That build takes any degree and keeps
+// the first MSA_MAX_DEG neighbours of a spin in registers.
 #define MSA_MAX_DEG   20
 
 // Coefficient width. The default build is the unit-weight kernel every
