@@ -1,0 +1,105 @@
+# Weighted multi-spin kernel on small, dense models
+
+The weighted multi-spin kernel, or `MSA`, now gives each replica its own Metropolis draw.
+On the `RTX A4000` the kernel runs dense models from degree 15 to degree 60 faster than simulated annealing, or `SA`.
+On the Advantage2 topology the kernel is faster than the previous weighted kernel.
+This page records the measurements for `QUI-2554`.
+
+## Setup
+
+- Device 0 is an `NVIDIA RTX A4000` with compute capability 8.6.
+- The driver is 615.71.10. The `quip-solver-cuda-ci` image supplies `CUDA 12.9.1`.
+- The base is commit `d04f51c` on `main`. The measured branch is `feature/qui-2554`.
+- The runs are from November 28, 2026.
+
+Each dense model is the complete graph `K_n` of `tests/msa_weighted_dense_gpu.rs`.
+Its couplings and fields are quarter units from −2 to 1.75.
+Each run uses 2,000 sweeps and four sweeps for each beta rung.
+A time is the kernel time of `bench_one`, and each value is the lowest of three or five runs.
+
+The Advantage2 row uses the cell of the [October page](2026-10-msa-weighted-lanes.md).
+That cell is the weighted I32 lane with weights to 5, at 64 reads and 1,024 sweeps.
+The value is the median over 40 records of the mean time for each sweep.
+
+## Results
+
+### The workload of the ticket
+
+`K_20` has degree 19. The run uses 64 reads.
+
+| Measure | Base | Branch |
+| --- | ---: | ---: |
+| `MSA` kernel time | 515.0 ms | 35.3 ms |
+| `SA` kernel time | 37.4 ms | 38.2 ms |
+| Distinct states of 64 reads at a fixed temperature | 3 | 64 |
+| Distinct states of 128 reads at a fixed temperature | not measured | 128 |
+
+The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give the same counts.
+
+### Advantage2
+
+| Kernel | Time for each sweep | Mean best energy |
+| --- | ---: | ---: |
+| October page | 355.4 µs | not recorded here |
+| Base, measured again | 350.5 µs and 352.6 µs | −48,980.625 |
+| Branch | 137.6 µs | −48,984.125 |
+
+### Kernel time by degree
+
+`K_n` has degree `n − 1`. The run uses 64 reads. Times are in milliseconds.
+
+| Degree | `MSA` I32 | `MSA` F32 | `SA` |
+| ---: | ---: | ---: | ---: |
+| 5 | 6.8 | 6.4 | 5.0 |
+| 10 | 15.4 | 15.0 | 14.4 |
+| 15 | 25.3 | 24.8 | 27.2 |
+| 17 | 29.8 | 29.3 | 37.7 |
+| 20 | 36.4 | 35.8 | 56.4 |
+| 30 | 72.0 | 71.3 | 115.5 |
+| 40 | 109.5 | 108.5 | 185.9 |
+| 50 | 166.7 | 165.4 | 262.7 |
+| 60 | 220.9 | 219.0 | 366.6 |
+
+`MSA` is faster than `SA` from degree 15. Below degree 15 `MSA` is slower at 64 reads.
+The degree limit of the weighted kernel is 60.
+
+### Best energy past degree 20
+
+The base refuses these models. At a raised limit, the base kernel returned one state, with an energy higher than the best energy of `SA`.
+
+| Model | Degree | `MSA` best energy | `SA` best energy |
+| --- | ---: | ---: | ---: |
+| `K_40` | 39 | −404,000 | −404,000 |
+| `K_61` | 60 | −920,500 | −920,500 |
+
+### More than 128 reads
+
+A weighted job of a library caller can now run 16 replica words.
+
+| `K_20` reads | Kernel time |
+| ---: | ---: |
+| 64 | 39.4 ms |
+| 1,024 | 84.2 ms |
+
+These two times come from one test, which runs each size once after a warm-up.
+
+## What changed in the kernel
+
+- Each lane of each replica word has its own draw. One hash gives the draws of four lanes.
+- The Metropolis test reads a threshold table for the current rung. No branch depends on the lane.
+- A thread sums the bond weights of its lanes in packed registers.
+  The largest local field of the model sets the lane width: 8, 16, or 32 bits.
+- A small color class runs one thread for each lane. In a larger class, a thread owns 1, 2, 4, or 8 bytes of a word.
+
+## Limits
+
+- One block of 256 threads runs one model on one streaming multiprocessor.
+  The multiprocessor holds 1,536 resident threads.
+- On `K_20` at 64 reads, 64 of the 256 threads work in each color step.
+  At 1,024 reads, 128 threads work, and each thread holds 8 lanes.
+- The kernel uses 168 registers for each thread, so a multiprocessor holds one block.
+- The binaries serve 128 reads at most, because `quip-solver-core` refuses a job that asks for more than the count in the identity.
+  The larger counts are for callers of `sample_ising` and `bench_one`.
+- The unit kernel still shares one draw between the replicas of a spin, and this work does not measure or change that.
+- A weighted kernel takes about one second longer to compile on a cold start. The caches hide this on later starts.
+- The beta range of a session is not part of this change.

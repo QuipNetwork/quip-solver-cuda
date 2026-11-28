@@ -65,6 +65,7 @@ The local field bound is the largest of these sums.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
   The default weighted lane is I32. F32 is also available.
   See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md).
+  See also the [dense-model measurements](docs/benchmarks/2026-11-msa-weighted-dense.md).
 
 The unit mining paths pass the timing and energy checks against `main` at `8826ca3` on the RTX A4000.
 See the [base and branch comparison](docs/benchmarks/2026-10-exact-coefficients-corpus.md) for per-binary results and evidence.
