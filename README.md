@@ -83,6 +83,28 @@ The miner loads the CUDA driver and compiles kernels at process start.
 
 [quip.network/quip-solver-core](https://gitlab.com/quip.network/quip-solver-core)
 publishes the solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) to crates.io.
+This crate builds on release 0.0.18-rc2 and speaks protocol version 3.
+It refuses a coordinator that answers with version 2, so update the coordinator first.
+
+### Beta ladder
+
+A version 3 coordinator can send a beta range and a schedule kind. The solver takes each value from the first source that has it:
+
+1. The job, for one model.
+2. `Configure`, for the session.
+3. The range that the solver derives from the coefficients of the model, and a geometric schedule.
+
+Two jobs share a launch when these four are equal:
+
+- The ladder.
+- The edge list.
+- The sweeps and the reads.
+- The coefficient step.
+
+Models with different weights derive different ranges, so each one starts its own launch.
+A range in `Configure` gives those models one ladder, and then one launch serves them.
+
+`--solve` reports the ladder that the kernel ran in `sampler.beta_ladder`.
 
 ## Running
 
@@ -167,6 +189,7 @@ By default, the probe draws couplings on the device with ChaCha8 and runs
 4 reads for 512 sweeps. An adaptive energy cutoff keeps about 1 in 16 salts.
 Probe target hits always proceed. The miner also audits about 1 in 200 rejects.
 Kept and audited salts receive a full MSA solve with exact host scoring.
+The full solve runs the beta ladder of the session. The probe keeps its own fixed geometric ladder, because its cutoff is calibrated for that ladder.
 
 The probe requires zero fields, both −1000 and +1000 milli couplings, degree
 at most 20, and a topology that fits the device's shared memory.

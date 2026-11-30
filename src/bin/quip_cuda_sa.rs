@@ -14,7 +14,7 @@ use quip_solver_cuda::{cuda_sa_identity, CudaSampler, KernelKind};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

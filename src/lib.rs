@@ -148,6 +148,14 @@ impl Sampler for MsaSampler {
         self.inner.max_reads()
     }
 
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.inner.beta_ladder(graph, params)
+    }
+
     fn apply_config(&self, backend_toml: &str) {
         self.inner.apply_config(backend_toml);
     }
@@ -381,6 +389,14 @@ impl Sampler for CudaSampler {
 
     fn max_reads(&self) -> u32 {
         streaming::max_reads(self.kernel, self.device.msa_replica_words)
+    }
+
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        Some(streaming::beta_ladder(graph, params))
     }
 
     fn apply_config(&self, backend_toml: &str) {

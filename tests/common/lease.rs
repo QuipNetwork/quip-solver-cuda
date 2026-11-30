@@ -156,7 +156,7 @@ impl Session {
             .await;
         session
             .send(coord_msg::Msg::Welcome(Welcome {
-                protocol_version: 2,
+                protocol_version: quip_solver_core::quip_protocol::session::PROTOCOL_VERSION,
             }))
             .await;
         session
@@ -166,6 +166,7 @@ impl Session {
                 heartbeat_s: 15,
                 reconnect_window_s: 60,
                 backend_toml: backend_toml.to_owned(),
+                ..Default::default()
             }))
             .await;
         session
@@ -305,7 +306,7 @@ impl Session {
             miner_msg::Msg::Reject(reject) => self.log.rejects.push(reject),
             miner_msg::Msg::Status(status) => self.log.jobs_done = Some(status.jobs_done),
             miner_msg::Msg::Fatal(fatal) => self.log.fatal = Some(fatal),
-            miner_msg::Msg::Capabilities(_) => {}
+            miner_msg::Msg::Capabilities(_) | miner_msg::Msg::CalibrateDone(_) => {}
         }
     }
 }
@@ -340,6 +341,7 @@ pub(crate) fn lease(
         generation,
         deadline_ms: 0,
         ising: None,
+        iqm: None,
         provenance: None,
         generator: Some(IsingProblemGenerator {
             algorithm: GeneratorAlgorithm::Blake3Chacha8V1 as i32,
@@ -349,6 +351,7 @@ pub(crate) fn lease(
             base_salt: vec![0x44; 32],
             salt_start,
             salt_count,
+            ..Default::default()
         }),
     }
 }

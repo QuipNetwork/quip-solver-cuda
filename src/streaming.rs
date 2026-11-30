@@ -29,8 +29,8 @@ use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg};
 use quip_protocol::scoring::energy_milli;
 use quip_solver_core::beta::default_ising_beta_range;
-use quip_solver_core::BetaSchedule;
 use quip_solver_core::SampleError as WireSampleError;
+use quip_solver_core::{BetaLadder, BetaSchedule};
 use quip_solver_core::{
     CancelToken, IsingGraph, SampleParams, SamplerResult, StreamJob, StreamOutcome, StreamResult,
 };
@@ -262,17 +262,42 @@ pub(crate) fn build_beta_schedule(
 ) -> (Vec<f32>, usize) {
     let _span = trace_span!("beta_build", num_sweeps).entered();
     let sweeps_per = sweeps_per_beta.max(1);
-    let num_betas = (num_sweeps / sweeps_per).max(1);
-    let (hot, cold) = beta_range.unwrap_or_else(|| default_ising_beta_range(graph));
     // `beta_factor` turns a beta for the model in units into one for the
     // kernel's integer delta (see `coefficients::CoefficientPlan`). It is
     // exactly 1.0 for a mining job, so the uploaded schedule is unchanged.
-    let sched: Vec<f32> = schedule
-        .build(hot, cold, num_betas)
+    let sched: Vec<f32> = ladder_betas(graph, num_sweeps, sweeps_per, beta_range, schedule)
         .iter()
         .map(|&b| (b * beta_factor) as f32)
         .collect();
     (sched, sweeps_per)
+}
+
+/// Beta at each rung of a job, in model units: the ladder that
+/// [`build_beta_schedule`] scales and uploads.
+fn ladder_betas(
+    graph: &IsingGraph,
+    num_sweeps: usize,
+    sweeps_per_beta: usize,
+    beta_range: Option<(f64, f64)>,
+    schedule: BetaSchedule,
+) -> Vec<f64> {
+    let num_betas = (num_sweeps / sweeps_per_beta.max(1)).max(1);
+    let (hot, cold) = beta_range.unwrap_or_else(|| default_ising_beta_range(graph));
+    schedule.build(hot, cold, num_betas)
+}
+
+/// The ladder a single job with these `params` runs, for `--solve` to report.
+pub(crate) fn beta_ladder(graph: &IsingGraph, params: &SampleParams) -> BetaLadder {
+    BetaLadder {
+        kind: params.schedule,
+        betas: ladder_betas(
+            graph,
+            params.num_sweeps,
+            params.sweeps_per_beta,
+            params.beta_range,
+            params.schedule,
+        ),
+    }
 }
 
 pub(crate) fn score_spins(spins: &[i8], graph: &IsingGraph) -> SamplerResult {
@@ -3113,6 +3138,29 @@ mod tests {
     }
 
     #[test]
+    fn the_reported_ladder_is_the_uploaded_schedule() {
+        let g = graph();
+        for schedule in [BetaSchedule::Geometric, BetaSchedule::Linear] {
+            for beta_range in [None, Some((0.5, 4.0))] {
+                let params = SampleParams {
+                    num_sweeps: 40,
+                    sweeps_per_beta: 4,
+                    beta_range,
+                    schedule,
+                    ..SampleParams::default()
+                };
+                let ladder = beta_ladder(&g, &params);
+                let (uploaded, _) = build_beta_schedule(&g, 40, 4, beta_range, schedule, 1.0);
+                assert_eq!(ladder.kind, schedule);
+                assert_eq!(ladder.betas.len(), 10);
+                #[allow(clippy::cast_possible_truncation)]
+                let narrowed: Vec<f32> = ladder.betas.iter().map(|&b| b as f32).collect();
+                assert_eq!(narrowed, uploaded);
+            }
+        }
+    }
+
+    #[test]
     fn a_promoted_slot_already_active_starts_its_clock_at_that_poll() {
         let seen = Instant::now();
         let mut ctrl = [0; CTRL_STRIDE];
@@ -3307,6 +3355,33 @@ mod tests {
         let plan = key.plan_for(&other).unwrap();
         assert_eq!(plan.arithmetic.coefficients.scale_milli, 1000);
         assert!(!key.matches(&other, plan));
+    }
+
+    /// QUI-2554 finding 5: a protocol version 3 coordinator pins one range in
+    /// `Configure`, and the core sets it on every job. Models whose default
+    /// ranges differ then share a launch.
+    #[test]
+    fn a_pinned_beta_range_lets_differently_weighted_models_share_a_session() {
+        let pin = Some((0.01, 20.0));
+        for kernel in [KernelKind::Sa, KernelKind::Msa] {
+            // Both models are weighted at scale 1000, so they plan alike.
+            let mut seed = job(1);
+            seed.graph.h = vec![2.0, -1.0, 0.0, 1.0];
+            let mut other = job(2);
+            other.graph.h = vec![3.0, -3.0, 0.0, 3.0];
+            let free = SessionKey::seed(&seed, 8, kernel, 5000, DEFAULT_MSA_LANE).unwrap();
+            assert!(
+                !free.matches(&other, free.plan_for(&other).unwrap()),
+                "{kernel:?}: the default ranges differ"
+            );
+            seed.params.beta_range = pin;
+            other.params.beta_range = pin;
+            let pinned = SessionKey::seed(&seed, 8, kernel, 5000, DEFAULT_MSA_LANE).unwrap();
+            assert!(
+                pinned.matches(&other, pinned.plan_for(&other).unwrap()),
+                "{kernel:?}: one pinned range, one session"
+            );
+        }
     }
 
     #[test]
