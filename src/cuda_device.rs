@@ -36,8 +36,10 @@ pub enum MsaLane {
     F32,
 }
 
-/// I32 is the default selected by `docs/benchmarks/2026-10-msa-weighted-lanes.md`.
-pub const DEFAULT_MSA_LANE: MsaLane = MsaLane::I32;
+/// F32 is the default. `docs/benchmarks/2026-11-msa-weighted-dense.md` has the
+/// times of both lanes. Its decisions use `__expf`, so they are not required
+/// to be the same on every GPU model.
+pub const DEFAULT_MSA_LANE: MsaLane = MsaLane::F32;
 
 /// Every GPU architecture the miner supports: the intersection of what NVRTC
 /// 12.9 targets natively (`sm_50..sm_121`, measured via `nvrtcGetSupportedArchs`

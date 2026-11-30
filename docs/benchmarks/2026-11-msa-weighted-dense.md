@@ -42,7 +42,10 @@ The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give
 | --- | ---: | ---: |
 | October page | 355.4 µs | not recorded here |
 | Base, measured again | 350.5 µs and 352.6 µs | −48,980.625 |
-| Branch | 119.1 µs | −48,961.375 |
+| Branch, I32 lane | 119.1 µs | −48,961.375 |
+| Branch, F32 lane | 138.5 µs | −48,986.125 |
+
+The F32 lane is the default lane. It is faster than the I32 lane on every dense model of the next table, and slower on this sparse cell.
 
 ### Kernel time by degree
 
