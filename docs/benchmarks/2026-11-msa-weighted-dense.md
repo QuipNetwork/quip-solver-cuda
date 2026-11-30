@@ -29,7 +29,7 @@ The value is the median over 40 records of the mean time for each sweep.
 
 | Measure | Base | Branch |
 | --- | ---: | ---: |
-| `MSA` kernel time | 515.0 ms | 34.6 ms |
+| `MSA` kernel time | 515.0 ms | 34.2 ms |
 | `SA` kernel time | 37.4 ms | 38.3 ms |
 | Distinct states of 64 reads at a fixed temperature | 3 | 64 |
 | Distinct states of 128 reads at a fixed temperature | not measured | 128 |
@@ -42,7 +42,7 @@ The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give
 | --- | ---: | ---: |
 | October page | 355.4 µs | not recorded here |
 | Base, measured again | 350.5 µs and 352.6 µs | −48,980.625 |
-| Branch | 121.3 µs | −48,987.375 |
+| Branch | 119.1 µs | −48,961.375 |
 
 ### Kernel time by degree
 
@@ -50,15 +50,15 @@ The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give
 
 | Degree | `MSA` I32 | `MSA` F32 | `SA` |
 | ---: | ---: | ---: | ---: |
-| 5 | 6.4 | 6.0 | 5.0 |
-| 10 | 15.0 | 14.5 | 14.6 |
-| 15 | 24.7 | 24.1 | 27.2 |
-| 17 | 28.7 | 28.0 | 37.8 |
-| 20 | 35.3 | 34.5 | 56.6 |
-| 30 | 71.2 | 70.2 | 115.3 |
-| 40 | 108.0 | 106.5 | 186.1 |
-| 50 | 166.1 | 164.2 | 262.6 |
-| 60 | 219.5 | 216.7 | 366.1 |
+| 5 | 6.3 | 5.8 | 5.0 |
+| 10 | 14.7 | 14.2 | 14.6 |
+| 15 | 24.4 | 23.7 | 27.3 |
+| 17 | 28.3 | 27.6 | 37.8 |
+| 20 | 34.7 | 34.0 | 56.5 |
+| 30 | 70.4 | 69.4 | 115.7 |
+| 40 | 106.7 | 105.4 | 186.4 |
+| 50 | 164.5 | 162.9 | 263.2 |
+| 60 | 217.3 | 215.2 | 368.1 |
 
 `MSA` is faster than `SA` from degree 15. Below degree 15 `MSA` is slower at 64 reads.
 The degree limit of the weighted kernel is 60.
@@ -78,14 +78,14 @@ A weighted job of a library caller can now run 16 replica words.
 
 | `K_20` reads | Kernel time |
 | ---: | ---: |
-| 64 | 34.6 ms |
-| 1,024 | 73.8 ms |
+| 64 | 34.2 ms |
+| 1,024 | 72.7 ms |
 
 These two times come from one test, which runs each size once after a warm-up.
 
 ## What changed in the kernel
 
-- Each lane of each replica word has its own draw. Each thread steps its own xorshift128+ generator, seeded from the job seed. One draw word gives the draws of four lanes on the I32 lane and of two lanes on the F32 lane.
+- Each lane of each replica word has its own draw. Each thread steps its own xoshiro128++ generator, seeded from the job seed. One draw word is two outputs of the generator. It gives the draws of four lanes on the I32 lane and of two lanes on the F32 lane.
   A seed repeats its reads on one build. The reads change with the block size and with the layout of a color class.
 - On the I32 lane, the Metropolis test reads a threshold table for the current rung where the rung has one. No branch depends on the lane. The F32 lane computes the exponential for each lane.
 - A thread sums the bond weights of its lanes in packed registers.

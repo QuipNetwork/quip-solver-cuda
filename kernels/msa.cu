@@ -157,18 +157,36 @@ __device__ __forceinline__ u64 splitmix64(u64 x) {
 }
 
 #ifdef QUIP_MSA_WEIGHTED
-// Next draw word of a thread: one step of xorshift128+ (Vigna, 2014) on the
-// thread's own state. The model loop seeds the state from the slot seed
-// through splitmix64, so a seed repeats its reads on one build. The reads
-// depend on which thread updates which lanes: they change with the block
-// size and with the layout of a class.
+// Next draw word of a thread: two outputs of xoshiro128++ (Blackman and
+// Vigna, 2019) on the thread's own state of four 32-bit words. The period is
+// 2^128 - 1.
+// The model loop seeds the state from the slot seed through splitmix64, so a
+// seed repeats its reads on one build. The reads depend on which thread
+// updates which lanes: they change with the block size and with the layout of
+// a class.
+__device__ __forceinline__ unsigned int lane_step(
+    unsigned int &a, unsigned int &b, unsigned int &c, unsigned int &d
+) {
+    const unsigned int sum = a + d;
+    const unsigned int r = ((sum << 7) | (sum >> 25)) + a;
+    const unsigned int t = b << 9;
+    c ^= a;
+    d ^= b;
+    b ^= c;
+    a ^= d;
+    c ^= t;
+    d = (d << 11) | (d >> 21);
+    return r;
+}
+
 __device__ __forceinline__ u64 lane_draw(u64 &s0, u64 &s1) {
-    u64 x = s0;
-    const u64 y = s1;
-    s0 = y;
-    x ^= x << 23;
-    s1 = x ^ y ^ (x >> 17) ^ (y >> 26);
-    return s1 + y;
+    unsigned int a = (unsigned int)s0, b = (unsigned int)(s0 >> 32);
+    unsigned int c = (unsigned int)s1, d = (unsigned int)(s1 >> 32);
+    const unsigned int lo = lane_step(a, b, c, d);
+    const unsigned int hi = lane_step(a, b, c, d);
+    s0 = a | ((u64)b << 32);
+    s1 = c | ((u64)d << 32);
+    return lo | ((u64)hi << 32);
 }
 
 #ifdef QUIP_MSA_LANE_I32
@@ -239,17 +257,25 @@ __device__ __forceinline__ unsigned int msa_decide(
     unsigned int ok = 0u;
     for (int m = 0; W * m < nl; ++m) {
         #pragma unroll
-        for (int r = 0; r < W; r += MSA_DRAW_LANES) {
+        for (int r = 0; r < W; r += 2 * MSA_DRAW_LANES) {
             const int l = W * m + r;
             if (l < nl) {
-                const u64 d = lane_draw(draw0, draw1);
-                unsigned int group = 0u;
+                // The draw words of two groups are taken first, in the
+                // order of the groups.
+                u64 dd[2];
+                dd[0] = lane_draw(draw0, draw1);
+                dd[1] = lane_draw(draw0, draw1);
                 #pragma unroll
-                for (int s = 0; s < MSA_DRAW_LANES; ++s) {
-                    const int q = (int)((acc[r + s] >> (W * m)) & field);
-                    group |= msa_lane_ok(2 * q - a, d, s, table, MSA_RUNG_ARGS) << s;
+                for (int h = 0; h < 2; ++h) {
+                    const u64 d = dd[h];
+                    unsigned int group = 0u;
+                    #pragma unroll
+                    for (int s = 0; s < MSA_DRAW_LANES; ++s) {
+                        const int q = (int)((acc[r + h * MSA_DRAW_LANES + s] >> (W * m)) & field);
+                        group |= msa_lane_ok(2 * q - a, d, s, table, MSA_RUNG_ARGS) << s;
+                    }
+                    ok |= group << (l + h * MSA_DRAW_LANES);
                 }
-                ok |= group << l;
             }
         }
     }
