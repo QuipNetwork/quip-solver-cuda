@@ -205,7 +205,7 @@ extern "C" __global__ void cuda_gibbs_self_feeding(
     int num_colors,
 
     // Shared annealing schedule
-    const float* __restrict__ beta_schedule,
+    const float* __restrict__ beta_schedule, // [slot_idx][num_betas]
     int num_betas,
     int sweeps_per_beta,
 
@@ -391,7 +391,7 @@ extern "C" __global__ void cuda_gibbs_self_feeding(
                      beta_idx < num_betas;
                      beta_idx++) {
                     float beta = __ldg(
-                        &beta_schedule[beta_idx]);
+                        &beta_schedule[(long long)slot_idx * num_betas + beta_idx]);
 
                     for (int sweep = 0;
                          sweep < sweeps_per_beta;

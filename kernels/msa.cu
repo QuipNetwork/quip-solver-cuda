@@ -452,7 +452,7 @@ __global__ void cuda_msa_self_feeding(
     int* slot_energies,
 
     // Shared beta schedule
-    const float* __restrict__ beta_schedule,
+    const float* __restrict__ beta_schedule, // [slot_idx][num_betas]
     int num_betas,
     int sweeps_per_beta,
 
@@ -468,8 +468,8 @@ __global__ void cuda_msa_self_feeding(
     unsigned int base_seed,
     int words
 #ifdef QUIP_MSA_LANE_I32
-    , const long long* __restrict__ beta_fixed
-    , const int* __restrict__ delta_cut
+    , const long long* __restrict__ beta_fixed // [slot_idx][num_betas]
+    , const int* __restrict__ delta_cut // [slot_idx][num_betas]
     , const long long* __restrict__ neglog_table
 #endif
 ) {
@@ -613,7 +613,7 @@ __global__ void cuda_msa_self_feeding(
 
             // Acceptance cuts for this rung: cut[m] = exp(-2 beta m) scaled
             // to the u64 range, non-increasing in m.
-            float beta = __ldg(&beta_schedule[beta_idx]);
+            float beta = __ldg(&beta_schedule[(long long)slot_idx * num_betas + beta_idx]);
 #ifndef QUIP_MSA_WEIGHTED
             if (tid <= MSA_MAX_FIELD) {
                 double p = exp(-2.0 * (double)beta * (double)tid);
@@ -638,8 +638,8 @@ __global__ void cuda_msa_self_feeding(
 
 #endif
 #ifdef QUIP_MSA_LANE_I32
-            const long long rung_beta = __ldg(&beta_fixed[beta_idx]);
-            const int rung_cut = __ldg(&delta_cut[beta_idx]);
+            const long long rung_beta = __ldg(&beta_fixed[(long long)slot_idx * num_betas + beta_idx]);
+            const int rung_cut = __ldg(&delta_cut[(long long)slot_idx * num_betas + beta_idx]);
             // Thresholds for g = 1..=g_lim, then a zero, which every cost
             // past the cut reads. kt_last is zero when the rung gets no
             // table: the range does not fit, or a threshold needs 17 bits.

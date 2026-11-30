@@ -130,4 +130,4 @@ These two times come from one test, which runs each size once after a warm-up.
   The larger counts are for callers of `sample_ising` and `bench_one`.
 - The unit kernel still shares one draw between the replicas of a spin, and this work does not measure or change that.
 - A weighted kernel takes about one second longer to compile on a cold start. The caches hide this on later starts.
-- The beta range of a session is not part of this change.
+- This page does not measure a launch whose jobs run different beta ladders.

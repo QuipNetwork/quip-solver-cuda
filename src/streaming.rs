@@ -395,7 +395,12 @@ struct SelfFeedingSession<'a> {
     d_samples: CudaSlice<i8>,
     d_energies: CudaSlice<i32>,
     d_ctrl: CudaSlice<i32>,
+    /// One ladder for each slot, `num_betas` rungs apart.
     d_beta: CudaSlice<f32>,
+    num_betas: usize,
+    /// Host copy of each slot's uploaded ladder, so a job whose ladder is
+    /// already in its slot skips the copy.
+    slot_ladders: Vec<Vec<f32>>,
 
     algo_state: AlgoState,
 
@@ -633,7 +638,7 @@ fn build_msa_weighted_state(
     stream: &Arc<CudaStream>,
     topology: &SelfFeedingTopology,
     reads_per_nonce: usize,
-    max_num_betas: usize,
+    ladder_len: usize,
     lane: Option<MsaLane>,
 ) -> Result<AlgoState, SampleError> {
     let largest_class = topology.colors.counts.iter().copied().max().unwrap_or(0);
@@ -654,8 +659,8 @@ fn build_msa_weighted_state(
     )?;
     let (d_beta_fixed, d_delta_cut, d_neglog) = match lane {
         MsaLane::I32 => (
-            Some(stream.alloc_zeros::<i64>(max_num_betas.max(1))?),
-            Some(stream.alloc_zeros::<i32>(max_num_betas.max(1))?),
+            Some(stream.alloc_zeros::<i64>(ladder_len)?),
+            Some(stream.alloc_zeros::<i32>(ladder_len)?),
             Some(stream.clone_htod(&neglog_table())?),
         ),
         MsaLane::F32 => (None, None, None),
@@ -674,13 +679,13 @@ fn build_sa_wide_state(
     stream: &Arc<CudaStream>,
     n: usize,
     num_nonces: usize,
-    max_num_betas: usize,
+    ladder_len: usize,
 ) -> Result<AlgoState, SampleError> {
     let total_threads = num_nonces * 256;
     Ok(AlgoState::SaWide {
         d_delta_energy: stream.alloc_zeros::<i32>(total_threads * n.max(1))?,
-        d_beta_fixed: stream.alloc_zeros::<i64>(max_num_betas.max(1))?,
-        d_delta_cut: stream.alloc_zeros::<i32>(max_num_betas.max(1))?,
+        d_beta_fixed: stream.alloc_zeros::<i64>(ladder_len)?,
+        d_delta_cut: stream.alloc_zeros::<i32>(ladder_len)?,
         d_neglog: stream.clone_htod(&neglog_table())?,
     })
 }
@@ -818,17 +823,20 @@ impl<'a> SelfFeedingSession<'a> {
         let d_energies =
             stream_compute.alloc_zeros::<i32>((total_slots * reads_per_nonce).max(1))?;
         let d_ctrl = stream_compute.alloc_zeros::<i32>(num_nonces * CTRL_STRIDE)?;
-        let d_beta = stream_compute.alloc_zeros::<f32>(max_num_betas.max(1))?;
+        // Every slot has its own ladder, so a job runs its own beta range.
+        let num_betas = max_num_betas.max(1);
+        let ladder_len = total_slots * num_betas;
+        let d_beta = stream_compute.alloc_zeros::<f32>(ladder_len)?;
 
         let algo_state = if kernel == KernelKind::Sa && plan.path == CoefficientPath::Wide {
-            build_sa_wide_state(&stream_compute, n, num_nonces, max_num_betas)?
+            build_sa_wide_state(&stream_compute, n, num_nonces, ladder_len)?
         } else if kernel == KernelKind::Msa && plan.path == CoefficientPath::Wide {
             build_msa_weighted_state(
                 device,
                 &stream_compute,
                 &topology,
                 reads_per_nonce,
-                max_num_betas,
+                ladder_len,
                 msa_lane,
             )?
         } else {
@@ -877,19 +885,30 @@ impl<'a> SelfFeedingSession<'a> {
             d_energies,
             d_ctrl,
             d_beta,
+            num_betas,
+            slot_ladders: vec![Vec::new(); total_slots],
             algo_state,
             launched: false,
             _streams: streams,
         })
     }
 
-    fn upload_beta_schedule(&mut self, sched: &[f32]) -> Result<(), SampleError> {
+    /// Upload the ladder of the job in `slot_idx`.
+    fn upload_ladder(&mut self, slot_idx: usize, sched: &[f32]) -> Result<(), SampleError> {
         let _span = trace_span!("upload", kind = "beta").entered();
-        if sched.is_empty() {
+        if sched.len() != self.num_betas {
+            return Err(SampleError::Driver(format!(
+                "upload_ladder: {} rungs do not match the session's {}",
+                sched.len(),
+                self.num_betas
+            )));
+        }
+        if self.slot_ladders[slot_idx] == sched {
             return Ok(());
         }
+        let rungs = slot_idx * self.num_betas..(slot_idx + 1) * self.num_betas;
         self.stream_transfer
-            .memcpy_htod(sched, &mut self.d_beta.slice_mut(0..sched.len()))?;
+            .memcpy_htod(sched, &mut self.d_beta.slice_mut(rungs.clone()))?;
         if let AlgoState::SaWide {
             d_beta_fixed,
             d_delta_cut,
@@ -904,14 +923,17 @@ impl<'a> SelfFeedingSession<'a> {
         {
             let (beta_fixed, delta_cut) = wide_rungs(sched);
             self.stream_transfer
-                .memcpy_htod(&beta_fixed, &mut d_beta_fixed.slice_mut(0..sched.len()))?;
+                .memcpy_htod(&beta_fixed, &mut d_beta_fixed.slice_mut(rungs.clone()))?;
             self.stream_transfer
-                .memcpy_htod(&delta_cut, &mut d_delta_cut.slice_mut(0..sched.len()))?;
+                .memcpy_htod(&delta_cut, &mut d_delta_cut.slice_mut(rungs))?;
         }
+        self.slot_ladders[slot_idx].clear();
+        self.slot_ladders[slot_idx].extend_from_slice(sched);
         Ok(())
     }
 
-    /// Upload one job's `h`/`J` into `(nonce_id, slot_id)` and mark it READY.
+    /// Upload one job's `h`/`J` and its `ladder` into `(nonce_id, slot_id)`
+    /// and mark it READY.
     /// The job's graph must already be known compatible with `self.topology`
     /// (same `N`/edges) — checked by the caller via [`SessionKey`].
     fn upload_slot(
@@ -919,9 +941,11 @@ impl<'a> SelfFeedingSession<'a> {
         nonce_id: usize,
         slot_id: usize,
         graph: &IsingGraph,
+        ladder: &[f32],
     ) -> Result<(), SampleError> {
         let _span = trace_span!("upload", kind = "slot", nonce_id, slot_id).entered();
         let slot_idx = nonce_id * usize::from(SLOTS_PER_NONCE) + slot_id;
+        self.upload_ladder(slot_idx, ladder)?;
         let n = self.topology.n;
 
         // `stage_h` is sized from `self.topology.n`, but the `h` produced
@@ -1215,7 +1239,6 @@ impl<'a> SelfFeedingSession<'a> {
     fn launch(
         &mut self,
         active_nonces: usize,
-        num_betas: usize,
         sweeps_per_beta: usize,
         seed: u32,
     ) -> Result<(), SampleError> {
@@ -1233,7 +1256,8 @@ impl<'a> SelfFeedingSession<'a> {
             block_dim: (limits.threads_per_block, 1, 1),
             shared_mem_bytes: self.algo_state.shared_mem_bytes(),
         };
-        let num_betas = to_kernel_i32("num_betas", num_betas)?;
+        // The kernels step from one slot's ladder to the next by this count.
+        let num_betas = to_kernel_i32("num_betas", self.num_betas)?;
         let sweeps_per_beta = to_kernel_i32("sweeps_per_beta", sweeps_per_beta)?;
 
         // Establish the one ordering the ctrl protocol cannot arbitrate: every
@@ -1465,9 +1489,10 @@ impl Drop for SelfFeedingSession<'_> {
 
 /// Structural + sampling-config identity a self-feeding session is built
 /// for. A job can reuse the running session iff it matches: same graph
-/// (topology, so the CSR/coloring/edge positions stay valid) and same
-/// beta-schedule shape and kind (so the shared beta buffer stays valid). `num_reads`
-/// only needs to fit under the session's established per-slot capacity.
+/// (topology, so the CSR/coloring/edge positions stay valid) and same rung
+/// count (so its ladder fits its slot). The beta range and the schedule kind
+/// are the job's own: every slot carries its ladder. `num_reads` only needs
+/// to fit under the session's established per-slot capacity.
 #[derive(Clone)]
 struct SessionKey {
     n: usize,
@@ -1475,28 +1500,17 @@ struct SessionKey {
     reads_per_nonce: usize,
     num_sweeps: usize,
     sweeps_per_beta: usize,
-    /// The range the schedule was built from: the job's own, or the default
-    /// the seed's coefficients produced. Keyed resolved, because two jobs
-    /// that both send `None` get different defaults when their fields differ.
-    beta_range: (f64, f64),
-    /// Shape of the ladder between the two ends of `beta_range`.
-    schedule: BetaSchedule,
-    /// Path and scale every job in the session runs at. A job at another
-    /// scale needs another schedule, and a job on another path another
-    /// kernel.
+    /// Path and scale every job in the session runs at. A job on another
+    /// path needs another kernel.
     plan: SessionArithmetic,
     kernel: KernelKind,
     wide_max_nodes: usize,
-    /// Unit-coupling field contribution, fixed by this session's topology.
-    unit_degree: Vec<usize>,
-    unit_connected: usize,
 }
 
-/// Arithmetic and literal-unit status validated for one admitted job.
+/// Arithmetic validated for one admitted job.
 #[derive(Clone, Copy)]
 struct JobPlan {
     arithmetic: SessionArithmetic,
-    unit_mining: bool,
 }
 
 impl SessionKey {
@@ -1507,46 +1521,30 @@ impl SessionKey {
         wide_max_nodes: usize,
     ) -> Result<Self, String> {
         let plan = coefficients::plan(kernel, &job.graph, wide_max_nodes)?;
-        let n = job.graph.h.len();
-        let mut unit_degree = vec![0; n];
-        for &(u, v) in job.graph.edges.iter() {
-            if u < n && v < n {
-                unit_degree[u] += 1;
-                unit_degree[v] += 1;
-            }
-        }
         Ok(Self {
             n: job.graph.h.len(),
             edges: job.graph.edges.clone(),
             reads_per_nonce,
             num_sweeps: job.params.num_sweeps,
             sweeps_per_beta: job.params.sweeps_per_beta.max(1),
-            beta_range: job
-                .params
-                .beta_range
-                .unwrap_or_else(|| default_ising_beta_range(&job.graph)),
-            schedule: job.params.schedule,
             plan: SessionArithmetic {
                 coefficients: plan,
                 msa_lane: None,
             },
             kernel,
             wide_max_nodes,
-            unit_connected: unit_degree.iter().filter(|&&degree| degree > 0).count(),
-            unit_degree,
         })
     }
 
     fn plan_for(&self, job: &StreamJob) -> Result<JobPlan, String> {
-        coefficients::plan_with_unit(self.kernel, &job.graph, self.wide_max_nodes).map(
-            |(coefficients, unit_mining)| JobPlan {
+        coefficients::plan(self.kernel, &job.graph, self.wide_max_nodes).map(|coefficients| {
+            JobPlan {
                 arithmetic: SessionArithmetic {
                     coefficients,
                     msa_lane: self.plan.msa_lane,
                 },
-                unit_mining,
-            },
-        )
+            }
+        })
     }
 
     fn matches(&self, job: &StreamJob, plan: JobPlan) -> bool {
@@ -1555,35 +1553,20 @@ impl SessionKey {
             && self.num_sweeps == job.params.num_sweeps
             && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
             && self.plan == plan.arithmetic
-            && self.beta_range == self.beta_range_for(job, plan.unit_mining)
-            && self.schedule == job.params.schedule
             && job.params.num_reads.max(1) <= self.reads_per_nonce
     }
 
-    #[allow(clippy::cast_precision_loss)] // Device-sized degrees and gap counts are below 2^53.
-    fn beta_range_for(&self, job: &StreamJob, unit_mining: bool) -> (f64, f64) {
-        job.params.beta_range.unwrap_or_else(|| {
-            if !unit_mining {
-                return default_ising_beta_range(&job.graph);
-            }
-            // Called after matching N/edges. All nonzero gaps are exactly one.
-            // Device-sized integer degrees and gap counts are exact in f64.
-            let mut max_field = 0;
-            let mut gaps = self.unit_connected;
-            for (&h, &degree) in job.graph.h.iter().zip(&self.unit_degree) {
-                let has_field = h != 0.0;
-                max_field = max_field.max(degree + usize::from(has_field));
-                if degree == 0 && has_field {
-                    gaps += 1;
-                }
-            }
-            if gaps == 0 {
-                return (0.1, 1.0);
-            }
-            let hot = std::f64::consts::LN_2 / (2.0 * max_field as f64);
-            let cold = (gaps as f64 / 0.01).ln() / 2.0;
-            (hot, cold.max(hot))
-        })
+    /// The ladder `job` runs in its slot. `job` matches this key.
+    fn ladder(&self, job: &StreamJob) -> Vec<f32> {
+        build_beta_schedule(
+            &job.graph,
+            self.num_sweeps,
+            self.sweeps_per_beta,
+            job.params.beta_range,
+            job.params.schedule,
+            self.plan.coefficients.beta_factor(),
+        )
+        .0
     }
 }
 
@@ -1709,10 +1692,9 @@ pub fn sample_one(
             msa_lane: None,
         },
     )?;
-    sess.upload_beta_schedule(&beta)?;
-    sess.upload_slot(0, 0, graph)?;
+    sess.upload_slot(0, 0, graph, &beta)?;
     let seed = kernel_seed(params.seed);
-    sess.launch(1, beta.len(), sweeps_per_beta, seed)?;
+    sess.launch(1, sweeps_per_beta, seed)?;
 
     let deadline = Instant::now() + Duration::from_mins(2);
     loop {
@@ -1862,8 +1844,7 @@ pub fn bench_one(
     let up0 = timing_event(device)?;
     let up1 = timing_event(device)?;
     up0.record(&sess.stream_transfer)?;
-    sess.upload_beta_schedule(&beta)?;
-    sess.upload_slot(0, 0, graph)?;
+    sess.upload_slot(0, 0, graph, &beta)?;
     sess.set_exit_now(0)?;
     up1.record(&sess.stream_transfer)?;
     sess.stream_transfer.synchronize()?; // commit setup before timing the launch
@@ -1874,7 +1855,7 @@ pub fn bench_one(
     let k1 = timing_event(device)?;
     let seed = kernel_seed(params.seed);
     k0.record(&sess.stream_compute)?;
-    sess.launch(1, beta.len(), sweeps_per_beta, seed)?;
+    sess.launch(1, sweeps_per_beta, seed)?;
     k1.record(&sess.stream_compute)?;
 
     // --- Poll to completion (host wall), then timed download. ---
@@ -2377,7 +2358,8 @@ fn refill_slots(
                         continue;
                     }
                     let uploaded = budget.mark();
-                    let upload = sess.upload_slot(nonce_id, usize::from(free), &j.graph);
+                    let ladder = feed.key.ladder(&j);
+                    let upload = sess.upload_slot(nonce_id, usize::from(free), &j.graph, &ladder);
                     budget.charge(Bucket::Upload, uploaded);
                     if let Err(e) = upload {
                         send_reject(feed.out, j, e.into());
@@ -2658,14 +2640,8 @@ fn run_session(
 
     let width = stream_width(device, kernel);
     let job_seed = seed.params.seed;
-    let (beta, sweeps_per_beta) = build_beta_schedule(
-        &seed.graph,
-        seed.params.num_sweeps,
-        seed.params.sweeps_per_beta,
-        Some(key.beta_range),
-        seed.params.schedule,
-        key.plan.coefficients.beta_factor(),
-    );
+    let num_betas = key.ladder(&seed).len();
+    let sweeps_per_beta = key.sweeps_per_beta;
     let topology = SelfFeedingTopology::build(&seed.graph);
     let mut feed = Feed {
         jobs,
@@ -2680,7 +2656,7 @@ fn run_session(
         topology,
         width,
         reads_per_nonce,
-        beta.len(),
+        num_betas,
         key.plan,
     ) {
         Ok(s) => s,
@@ -2690,11 +2666,6 @@ fn run_session(
             return feed.jobs.blocking_recv();
         }
     };
-    if let Err(e) = sess.upload_beta_schedule(&beta) {
-        send_reject(out, seed, e.into());
-        return feed.jobs.blocking_recv();
-    }
-
     let (cold, halt) = drain_cold_start(&mut feed, seed, width);
     let active_nonces = cold.len();
     eprintln!(
@@ -2702,19 +2673,14 @@ fn run_session(
     );
     let mut slots: Vec<SlotState> = (0..width).map(|_| SlotState::default()).collect();
     for (nonce_id, job) in cold.into_iter().enumerate() {
-        if let Err(e) = sess.upload_slot(nonce_id, 0, &job.graph) {
+        if let Err(e) = sess.upload_slot(nonce_id, 0, &job.graph, &key.ladder(&job)) {
             send_reject(out, job, e.into());
             continue;
         }
         slots[nonce_id].assign_active(0, job);
     }
 
-    if let Err(e) = sess.launch(
-        active_nonces,
-        beta.len(),
-        sweeps_per_beta,
-        session_seed(job_seed),
-    ) {
+    if let Err(e) = sess.launch(active_nonces, sweeps_per_beta, session_seed(job_seed)) {
         // The cold-start jobs are held in `slots`, not handed off: with no
         // kernel running none of them can ever complete, so reject them here
         // rather than drop them and leave the coordinator waiting on results
@@ -3254,20 +3220,25 @@ mod tests {
     }
 
     #[test]
-    fn session_key_rejects_a_different_beta_range() {
+    fn session_key_admits_a_different_beta_range_with_its_own_ladder() {
         let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.beta_range = Some((0.1, 10.0));
-        assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
+        assert!(key.matches(&other, key.plan_for(&other).unwrap()));
+        let ladder = key.ladder(&other);
+        assert_eq!(ladder.len(), key.ladder(&job(1)).len());
+        assert!((ladder[0] - 0.1).abs() < 1e-6, "{ladder:?}");
+        assert!((ladder[ladder.len() - 1] - 10.0).abs() < 1e-4, "{ladder:?}");
     }
 
-    /// A linear job must not reuse a geometric session's beta buffer.
+    /// A linear job shares a geometric session: its slot holds its ladder.
     #[test]
-    fn session_key_rejects_a_different_schedule_kind() {
+    fn session_key_admits_a_different_schedule_kind_with_its_own_ladder() {
         let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.schedule = BetaSchedule::Linear;
-        assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
+        assert!(key.matches(&other, key.plan_for(&other).unwrap()));
+        assert_ne!(key.ladder(&other), key.ladder(&job(2)));
     }
 
     #[test]
@@ -3331,102 +3302,23 @@ mod tests {
         );
     }
 
+    /// QUI-2554 finding 5: models whose default ranges differ share a
+    /// launch, each on the ladder it would run alone.
     #[test]
-    fn session_key_separates_default_beta_ranges() {
-        // Same scale (1000) and topology, different field: the default range differs.
-        let seed = job(1);
-        let mut other = job(2);
-        other.graph.h = vec![3.0, -3.0, 0.0, 3.0];
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
-        let plan = key.plan_for(&other).unwrap();
-        assert_eq!(plan.arithmetic.coefficients.scale_milli, 1000);
-        assert!(!key.matches(&other, plan));
-    }
-
-    /// QUI-2554 finding 5: a protocol version 3 coordinator pins one range in
-    /// `Configure`, and the core sets it on every job. Models whose default
-    /// ranges differ then share a launch.
-    #[test]
-    fn a_pinned_beta_range_lets_differently_weighted_models_share_a_session() {
-        let pin = Some((0.01, 20.0));
+    fn differently_weighted_models_share_a_session_on_their_own_ladders() {
         for kernel in [KernelKind::Sa, KernelKind::Msa] {
             // Both models are weighted at scale 1000, so they plan alike.
             let mut seed = job(1);
             seed.graph.h = vec![2.0, -1.0, 0.0, 1.0];
             let mut other = job(2);
             other.graph.h = vec![3.0, -3.0, 0.0, 3.0];
-            let free = SessionKey::seed(&seed, 8, kernel, 5000).unwrap();
-            assert!(
-                !free.matches(&other, free.plan_for(&other).unwrap()),
-                "{kernel:?}: the default ranges differ"
-            );
-            seed.params.beta_range = pin;
-            other.params.beta_range = pin;
-            let pinned = SessionKey::seed(&seed, 8, kernel, 5000).unwrap();
-            assert!(
-                pinned.matches(&other, pinned.plan_for(&other).unwrap()),
-                "{kernel:?}: one pinned range, one session"
-            );
-        }
-    }
-
-    #[test]
-    fn unit_session_beta_matches_sdk_for_fields_and_isolated_nodes() {
-        let mut seed = job(1);
-        seed.graph = IsingGraph::new(
-            vec![0.0; 5],
-            vec![1.0; 4],
-            vec![(0, 1), (1, 2), (2, 3), (3, 0)],
-        );
-        let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000).unwrap();
-        for fields in 0..243 {
-            let mut code = fields;
-            for h in &mut seed.graph.h {
-                *h = [-1.0, 0.0, 1.0][code % 3];
-                code /= 3;
-            }
-            for signs in 0..16 {
-                for (edge, j) in seed.graph.j.iter_mut().enumerate() {
-                    *j = if signs >> edge & 1 == 0 { -1.0 } else { 1.0 };
-                }
-                let expected = default_ising_beta_range(&seed.graph);
-                let actual = key.beta_range_for(&seed, key.plan_for(&seed).unwrap().unit_mining);
-                assert_eq!(
-                    (actual.0.to_bits(), actual.1.to_bits()),
-                    (expected.0.to_bits(), expected.1.to_bits())
-                );
-                assert_eq!(
-                    key.matches(&seed, key.plan_for(&seed).unwrap()),
-                    key.beta_range == expected
-                );
-            }
-        }
-        seed.params.beta_range = Some((0.125, 9.5));
-        assert_eq!(
-            key.beta_range_for(&seed, key.plan_for(&seed).unwrap().unit_mining),
-            (0.125, 9.5)
-        );
-    }
-
-    #[test]
-    fn unit_session_beta_keeps_sdk_fallbacks() {
-        for graph in [
-            IsingGraph::new(vec![], vec![], vec![]),
-            IsingGraph::new(vec![0.0, -0.0], vec![], vec![]),
-            IsingGraph::new(vec![1.0, 0.0], vec![], vec![(0, 1)]),
-            IsingGraph::new(vec![1.0, 0.0], vec![0.0], vec![(0, 1)]),
-            IsingGraph::new(vec![1.0 + f64::EPSILON, 0.0], vec![1.0], vec![(0, 1)]),
-            IsingGraph::new(vec![0.25, -0.75], vec![0.5], vec![(0, 1)]),
-        ] {
-            let mut seed = job(1);
-            seed.graph = graph;
-            let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000).unwrap();
-            let actual = key.beta_range_for(&seed, key.plan_for(&seed).unwrap().unit_mining);
-            let expected = default_ising_beta_range(&seed.graph);
-            assert_eq!(
-                (actual.0.to_bits(), actual.1.to_bits()),
-                (expected.0.to_bits(), expected.1.to_bits())
-            );
+            let key = SessionKey::seed(&seed, 8, kernel, 5000).unwrap();
+            let plan = key.plan_for(&other).unwrap();
+            assert_eq!(plan.arithmetic.coefficients.scale_milli, 1000);
+            assert!(key.matches(&other, plan), "{kernel:?}");
+            let alone = SessionKey::seed(&other, 8, kernel, 5000).unwrap();
+            assert_eq!(key.ladder(&other), alone.ladder(&other), "{kernel:?}");
+            assert_ne!(key.ladder(&other), key.ladder(&seed), "{kernel:?}");
         }
     }
 

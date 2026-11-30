@@ -294,6 +294,78 @@ fn assert_stream_separates_scales(kind: KernelKind) {
     assert_eq!(seen, [true, true], "both scales must produce a result");
 }
 
+/// One session, jobs with different beta ranges: each slot runs its own
+/// ladder. The jobs on the default range end far colder than the jobs on a
+/// hot range. One ladder for the whole session would make the two alike.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn stream_runs_each_job_on_its_own_ladder() {
+    use quip_solver_core::{CancelToken, StreamJob, StreamOutcome, StreamResult};
+    use quip_solver_cuda::nvml_gov::UtilGovernor;
+    use quip_solver_cuda::streaming::run_stream;
+    use tokio::sync::mpsc::channel;
+
+    const JOBS: usize = 12;
+    let unit = IsingGraph::new(
+        vec![0.0; 12],
+        vec![-1.0; 12],
+        (0..12).map(|i| (i, (i + 1) % 12)).collect::<Vec<_>>(),
+    );
+    for (kind, graph) in [
+        (KernelKind::Sa, unit.clone()),
+        (KernelKind::Msa, unit.clone()),
+        (KernelKind::Gibbs, unit),
+        (KernelKind::Sa, quarter_ring(12)),
+        (KernelKind::Msa, quarter_ring(12)),
+    ] {
+        let ground = brute_force_min(&graph);
+        let (job_tx, job_rx) = channel::<StreamJob>(JOBS);
+        let (res_tx, mut res_rx) = channel::<StreamResult>(JOBS);
+        for id in 0..JOBS {
+            let mut params = params();
+            if id % 2 == 1 {
+                params.beta_range = Some((1e-4, 2e-4));
+            }
+            job_tx
+                .try_send(StreamJob {
+                    job_id: vec![u8::try_from(id).unwrap()],
+                    graph: graph.clone(),
+                    params,
+                    watermark: None,
+                })
+                .unwrap();
+        }
+        drop(job_tx);
+        let driver = std::thread::spawn(move || {
+            let device = device(kind);
+            let gov = UtilGovernor::start(&device.pci_bus_id, 90, false);
+            run_stream(device, kind, job_rx, res_tx, CancelToken::default(), &gov);
+        });
+        // Energy sum and read count: [default range, hot range].
+        let mut sum = [0i64; 2];
+        let mut count = [0i64; 2];
+        while let Some(result) = res_rx.blocking_recv() {
+            let id = usize::from(result.job_id[0]);
+            let StreamOutcome::Completed(reads) = result.outcome else {
+                panic!("{kind:?} job {id} was cancelled");
+            };
+            for read in reads.expect("stream solves") {
+                sum[id % 2] += read.energy_milli;
+                count[id % 2] += 1;
+            }
+        }
+        driver.join().expect("stream driver exits");
+        assert_eq!(count, [6 * 64, 6 * 64], "{kind:?}: every job must report");
+        let cold = sum[0] / count[0];
+        let hot = sum[1] / count[1];
+        assert!(
+            hot - cold > -ground / 12,
+            "{kind:?}: default-range mean {cold}, hot-range mean {hot}, ground {ground}"
+        );
+    }
+}
+
 #[test]
 #[serial]
 #[ignore = "requires CUDA GPU; run with make test-gpu"]

@@ -154,7 +154,7 @@ __global__ void cuda_sa_self_feeding(
     int* slot_energies,
 
     // Shared beta schedule
-    const float* __restrict__ beta_schedule,
+    const float* __restrict__ beta_schedule, // [slot_idx][num_betas]
     int num_betas,
     int sweeps_per_beta,
 
@@ -173,8 +173,8 @@ __global__ void cuda_sa_self_feeding(
     delta_t* delta_energy_workspace,
     int max_N
 #ifdef QUIP_SA_WIDE
-    , const long long* __restrict__ beta_fixed
-    , const int* __restrict__ delta_cut
+    , const long long* __restrict__ beta_fixed // [slot_idx][num_betas]
+    , const int* __restrict__ delta_cut // [slot_idx][num_betas]
     , const long long* __restrict__ neglog_table
 #endif
 ) {
@@ -324,11 +324,11 @@ __global__ void cuda_sa_self_feeding(
                     break;
                 }
 #ifdef QUIP_SA_WIDE
-                const long long rung_beta = __ldg(&beta_fixed[beta_idx]);
-                const int rung_cut = __ldg(&delta_cut[beta_idx]);
+                const long long rung_beta = __ldg(&beta_fixed[(long long)slot_idx * num_betas + beta_idx]);
+                const int rung_cut = __ldg(&delta_cut[(long long)slot_idx * num_betas + beta_idx]);
 #else
                 float beta = __ldg(
-                    &beta_schedule[beta_idx]);
+                    &beta_schedule[(long long)slot_idx * num_betas + beta_idx]);
                 float threshold = 22.18f / beta;
 #endif
 

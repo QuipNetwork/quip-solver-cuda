@@ -95,15 +95,14 @@ A version 3 coordinator can send a beta range and a schedule kind. The solver ta
 2. `Configure`, for the session.
 3. The range that the solver derives from the coefficients of the model, and a geometric schedule.
 
-Two jobs share a launch when these four are equal:
+Each job runs its own ladder. Two jobs share a launch when these three are equal:
 
-- The ladder.
 - The edge list.
-- The sweeps and the reads.
+- The sweeps, the sweeps for each beta, and the reads.
 - The coefficient step.
 
-Models with different weights derive different ranges, so each one starts its own launch.
-A range in `Configure` gives those models one ladder, and then one launch serves them.
+Models with different weights derive different ranges, and one launch serves them.
+A job with a linear schedule and a job with a geometric schedule also share a launch.
 
 `--solve` reports the ladder that the kernel ran in `sampler.beta_ladder`.
 
