@@ -476,7 +476,9 @@ __global__ void cuda_msa_self_feeding(
     extern __shared__ u64 smem[];
     u64* state = smem;                                        // N * words
     u64* cut = smem + (size_t)N * (size_t)words;              // MSA_MAX_FIELD + 1
+#ifndef QUIP_MSA_WEIGHTED
     unsigned char* row = (unsigned char*)(cut + (MSA_MAX_FIELD + 1));  // MSA_ROW
+#endif
     // Static members. capacity::MSA_STATIC_SHARED_BYTES (16) bounds their
     // size: the host refuses a loaded function that reports more.
     __shared__ int s_active_slot;
