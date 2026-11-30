@@ -6,6 +6,7 @@
 //! owns every bound on those values so the binaries, the device, and the
 //! backend identities cannot disagree.
 
+use crate::cuda_device::MsaLane;
 use crate::kernel::KernelKind;
 use thiserror::Error;
 
@@ -185,6 +186,31 @@ pub const MSA_MAX_READS: usize = MSA_LANES * MSA_REPLICA_WORDS;
 #[must_use]
 pub fn msa_max_reads(words: usize) -> usize {
     MSA_LANES.saturating_mul(words)
+}
+
+/// 64-lane replica words per spin that hold `reads` reads: a power of two,
+/// which the kernel's thread-to-word mask requires.
+#[must_use]
+pub fn msa_words(reads: usize) -> usize {
+    reads.div_ceil(MSA_LANES).next_power_of_two()
+}
+
+/// Lane arithmetic of a weighted msa session whose largest colour class has
+/// `largest_class` spins. F32 while every class fits the kernel's lane mode,
+/// one thread for each lane (`word_items * 64 <= blockDim.x` in
+/// `kernels/msa.cu`), and I32 once a thread tests several lanes: I32 takes
+/// four lanes from a draw word where F32 takes two. Measured on an RTX A4000,
+/// `docs/benchmarks/2026-11-msa-weighted-dense.md`.
+#[must_use]
+pub fn msa_weighted_lane(largest_class: usize, reads: usize) -> MsaLane {
+    let lanes = largest_class
+        .saturating_mul(msa_words(reads))
+        .saturating_mul(MSA_LANES);
+    if lanes <= MSA_THREADS_PER_NONCE as usize {
+        MsaLane::F32
+    } else {
+        MsaLane::I32
+    }
 }
 
 /// Threads per block the msa kernel launches. Measured faster than 512 and
@@ -780,6 +806,23 @@ mod tests {
     }
 
     /// msa has no static ceiling either; the device budget is what refuses.
+    #[test]
+    fn weighted_lane_is_f32_only_while_every_class_runs_one_thread_per_lane() {
+        // 256 threads hold four 64-lane words.
+        assert_eq!(msa_weighted_lane(1, 64), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(4, 64), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(5, 64), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(2, 128), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(3, 128), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(1, 256), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(1, 1024), MsaLane::I32);
+        // A read count below one word still takes a whole word.
+        assert_eq!(msa_weighted_lane(4, 8), MsaLane::F32);
+        // 65 reads take two words.
+        assert_eq!(msa_weighted_lane(3, 65), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(0, 64), MsaLane::F32);
+    }
+
     #[test]
     fn advertised_passes_msa_through_above_the_default() {
         assert_eq!(advertised_nodes(KernelKind::Msa, 8192), 8192);

@@ -36,11 +36,6 @@ pub enum MsaLane {
     F32,
 }
 
-/// F32 is the default. `docs/benchmarks/2026-11-msa-weighted-dense.md` has the
-/// times of both lanes. Its decisions use `__expf`, so they are not required
-/// to be the same on every GPU model.
-pub const DEFAULT_MSA_LANE: MsaLane = MsaLane::F32;
-
 /// Every GPU architecture the miner supports: the intersection of what NVRTC
 /// 12.9 targets natively (`sm_50..sm_121`, measured via `nvrtcGetSupportedArchs`
 /// 2026-08-14) and what the kernels require — all three call `__nanosleep`, an

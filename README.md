@@ -64,8 +64,9 @@ The local field bound is the largest of these sums.
   Unit models of degree at most 20 use the unit-weight kernel.
   All other models use the weighted kernel at the model's GCD step.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
-  The default weighted lane is F32. I32 is also available, and its integer
-  accept decision is the same on every GPU model.
+  The weighted kernel has an F32 lane and an I32 lane. The solver selects the lane from the color classes of the topology and the read count.
+  It selects F32 when the largest color class times the count of 64-read words is at most 4, and I32 for each larger model.
+  The integer accept decision of I32 is the same on every GPU model. The decision of F32 is not required to be.
   See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md).
   See also the [dense-model measurements](docs/benchmarks/2026-11-msa-weighted-dense.md).
 

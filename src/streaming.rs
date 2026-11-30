@@ -18,7 +18,7 @@
 use crate::accept_table::{neglog_table, wide_rungs};
 use crate::capacity;
 use crate::coefficients::{self, CoefficientPath, CoefficientPlan};
-use crate::cuda_device::{CudaDevice, MsaLane, DEFAULT_MSA_LANE};
+use crate::cuda_device::{CudaDevice, MsaLane};
 use crate::driver_budget::{Bucket, DriverBudget};
 use crate::kernel::KernelKind;
 use crate::nvml_gov::UtilGovernor;
@@ -505,7 +505,10 @@ impl SlotCoefficients {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SessionArithmetic {
     coefficients: CoefficientPlan,
-    msa_lane: MsaLane,
+    /// Weighted msa lane a bench run forces. `None` takes
+    /// [`capacity::msa_weighted_lane`], which the topology and the read
+    /// count fix, so every job of a session gets the same lane.
+    msa_lane: Option<MsaLane>,
 }
 
 /// Kernel-specific buffers, kept out of `Option`s: which variant is
@@ -574,9 +577,7 @@ fn build_msa_state(
     // 64 times a power of two, so this is a power of two, which the kernel's
     // thread-to-word mask requires: 1 or 2 on the unit kernel, up to
     // `MSA_SESSION_MAX_WORDS` on the weighted ones.
-    let words = reads_per_nonce
-        .div_ceil(capacity::MSA_LANES)
-        .next_power_of_two();
+    let words = capacity::msa_words(reads_per_nonce);
     let shared = capacity::msa_shared_bytes(topology.n, words);
     // Defense in depth, as the `n > device.max_nodes` guard in `build`: the
     // node ceiling was resolved for two words at open, so this fires only
@@ -633,8 +634,12 @@ fn build_msa_weighted_state(
     topology: &SelfFeedingTopology,
     reads_per_nonce: usize,
     max_num_betas: usize,
-    lane: MsaLane,
+    lane: Option<MsaLane>,
 ) -> Result<AlgoState, SampleError> {
+    let largest_class = topology.colors.counts.iter().copied().max().unwrap_or(0);
+    let lane = lane.unwrap_or_else(|| {
+        capacity::msa_weighted_lane(usize::try_from(largest_class).unwrap_or(0), reads_per_nonce)
+    });
     if device.msa_weighted.is_none() {
         return Err(SampleError::Unsupported(
             "weighted MSA requires an MSA device open".into(),
@@ -1500,7 +1505,6 @@ impl SessionKey {
         reads_per_nonce: usize,
         kernel: KernelKind,
         wide_max_nodes: usize,
-        msa_lane: MsaLane,
     ) -> Result<Self, String> {
         let plan = coefficients::plan(kernel, &job.graph, wide_max_nodes)?;
         let n = job.graph.h.len();
@@ -1524,7 +1528,7 @@ impl SessionKey {
             schedule: job.params.schedule,
             plan: SessionArithmetic {
                 coefficients: plan,
-                msa_lane,
+                msa_lane: None,
             },
             kernel,
             wide_max_nodes,
@@ -1702,7 +1706,7 @@ pub fn sample_one(
         beta.len(),
         SessionArithmetic {
             coefficients: plan,
-            msa_lane: DEFAULT_MSA_LANE,
+            msa_lane: None,
         },
     )?;
     sess.upload_beta_schedule(&beta)?;
@@ -1796,7 +1800,8 @@ fn poll_until_complete(
 /// making the launch a discrete instance `nsys`/`ncu` attribute cleanly.
 /// Reuses the `.cu` kernels unchanged — no device code is added.
 ///
-/// `msa_lane == None` plans normally and uses the default weighted lane.
+/// `msa_lane == None` plans normally and takes the lane of
+/// [`capacity::msa_weighted_lane`].
 /// `Some(lane)` forces weighted MSA, even for unit models, at the GCD scale.
 ///
 /// # Errors
@@ -1849,7 +1854,7 @@ pub fn bench_one(
         beta.len(),
         SessionArithmetic {
             coefficients: plan,
-            msa_lane: msa_lane.unwrap_or(DEFAULT_MSA_LANE),
+            msa_lane,
         },
     )?;
 
@@ -2625,7 +2630,6 @@ fn run_session(
         reads_per_nonce,
         kernel,
         wide_max_nodes(device, kernel),
-        DEFAULT_MSA_LANE,
     ) {
         Ok(key) => key,
         Err(why) => {
@@ -3213,13 +3217,13 @@ mod tests {
     #[test]
     fn session_key_matches_an_identical_job() {
         let seed = job(1);
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
         assert!(key.matches(&seed, key.plan_for(&seed).unwrap()));
     }
 
     #[test]
     fn session_key_rejects_a_different_node_count() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.graph.h.push(0.5);
         assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
@@ -3227,7 +3231,7 @@ mod tests {
 
     #[test]
     fn session_key_rejects_different_edges() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.graph.edges = vec![(0, 1), (1, 2), (2, 3), (0, 2)].into();
         assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
@@ -3235,7 +3239,7 @@ mod tests {
 
     #[test]
     fn session_key_rejects_a_different_sweep_count() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.num_sweeps += 1;
         assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
@@ -3243,7 +3247,7 @@ mod tests {
 
     #[test]
     fn session_key_rejects_a_different_sweeps_per_beta() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.sweeps_per_beta = 4;
         assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
@@ -3251,7 +3255,7 @@ mod tests {
 
     #[test]
     fn session_key_rejects_a_different_beta_range() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.beta_range = Some((0.1, 10.0));
         assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
@@ -3260,7 +3264,7 @@ mod tests {
     /// A linear job must not reuse a geometric session's beta buffer.
     #[test]
     fn session_key_rejects_a_different_schedule_kind() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.schedule = BetaSchedule::Linear;
         assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
@@ -3290,7 +3294,7 @@ mod tests {
 
     #[test]
     fn session_key_rejects_more_reads_than_the_session_allocated() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.num_reads = 8;
         assert!(
@@ -3306,28 +3310,10 @@ mod tests {
         // Both sides apply `.max(1)`, so 0 and 1 are the same session.
         let mut seed = job(1);
         seed.params.sweeps_per_beta = 0;
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.sweeps_per_beta = 1;
         assert!(key.matches(&other, key.plan_for(&other).unwrap()));
-    }
-
-    #[test]
-    fn session_key_separates_weighted_msa_lanes() {
-        let mut seed = job(1);
-        seed.graph.h[0] = 0.25;
-        let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000, MsaLane::I32).unwrap();
-        let integer = key.plan_for(&seed).unwrap();
-        assert_eq!(integer.arithmetic.coefficients.path, CoefficientPath::Wide);
-        assert!(key.matches(&seed, integer));
-        let float = JobPlan {
-            arithmetic: SessionArithmetic {
-                msa_lane: MsaLane::F32,
-                ..integer.arithmetic
-            },
-            ..integer
-        };
-        assert!(!key.matches(&seed, float));
     }
 
     #[test]
@@ -3336,7 +3322,7 @@ mod tests {
         let mut thousand_x = job(2);
         thousand_x.graph.h.iter_mut().for_each(|v| *v *= 1000.0);
         thousand_x.graph.j.iter_mut().for_each(|v| *v *= 1000.0);
-        let key = SessionKey::seed(&one_x, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&one_x, 8, KernelKind::Sa, 0).unwrap();
         let plan = key.plan_for(&thousand_x).unwrap();
         assert_eq!(plan.arithmetic.coefficients.scale_milli, 1_000_000);
         assert!(
@@ -3351,7 +3337,7 @@ mod tests {
         let seed = job(1);
         let mut other = job(2);
         other.graph.h = vec![3.0, -3.0, 0.0, 3.0];
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
         let plan = key.plan_for(&other).unwrap();
         assert_eq!(plan.arithmetic.coefficients.scale_milli, 1000);
         assert!(!key.matches(&other, plan));
@@ -3369,14 +3355,14 @@ mod tests {
             seed.graph.h = vec![2.0, -1.0, 0.0, 1.0];
             let mut other = job(2);
             other.graph.h = vec![3.0, -3.0, 0.0, 3.0];
-            let free = SessionKey::seed(&seed, 8, kernel, 5000, DEFAULT_MSA_LANE).unwrap();
+            let free = SessionKey::seed(&seed, 8, kernel, 5000).unwrap();
             assert!(
                 !free.matches(&other, free.plan_for(&other).unwrap()),
                 "{kernel:?}: the default ranges differ"
             );
             seed.params.beta_range = pin;
             other.params.beta_range = pin;
-            let pinned = SessionKey::seed(&seed, 8, kernel, 5000, DEFAULT_MSA_LANE).unwrap();
+            let pinned = SessionKey::seed(&seed, 8, kernel, 5000).unwrap();
             assert!(
                 pinned.matches(&other, pinned.plan_for(&other).unwrap()),
                 "{kernel:?}: one pinned range, one session"
@@ -3392,7 +3378,7 @@ mod tests {
             vec![1.0; 4],
             vec![(0, 1), (1, 2), (2, 3), (3, 0)],
         );
-        let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000).unwrap();
         for fields in 0..243 {
             let mut code = fields;
             for h in &mut seed.graph.h {
@@ -3434,7 +3420,7 @@ mod tests {
         ] {
             let mut seed = job(1);
             seed.graph = graph;
-            let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000, DEFAULT_MSA_LANE).unwrap();
+            let key = SessionKey::seed(&seed, 8, KernelKind::Msa, 5000).unwrap();
             let actual = key.beta_range_for(&seed, key.plan_for(&seed).unwrap().unit_mining);
             let expected = default_ising_beta_range(&seed.graph);
             assert_eq!(
@@ -3447,7 +3433,7 @@ mod tests {
     #[test]
     fn try_pull_refuses_without_ending_the_session() {
         let (tx, mut rx) = channel::<StreamJob>(4);
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         let mut bad = job(2);
         bad.graph.h[0] = 0.0005; // sub-milli
         tx.try_send(bad).unwrap();
@@ -3660,7 +3646,7 @@ mod tests {
         let (job_tx, mut job_rx) = channel::<StreamJob>(4);
         let (res_tx, _res_rx) = channel::<StreamResult>(4);
         let seed = job(1);
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
         job_tx.try_send(job(2)).expect("queue a second job");
         drop(job_tx);
 
@@ -3683,7 +3669,7 @@ mod tests {
         let (job_tx, mut job_rx) = channel::<StreamJob>(4);
         let (res_tx, _res_rx) = channel::<StreamResult>(4);
         let seed = job(1);
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
         let mut other = job(2);
         other.params.num_sweeps += 1;
         job_tx.try_send(other).expect("queue a mismatched job");
@@ -3709,7 +3695,7 @@ mod tests {
         let (job_tx, mut job_rx) = channel::<StreamJob>(4);
         let (res_tx, _res_rx) = channel::<StreamResult>(4);
         let seed = job(1);
-        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, 0).unwrap();
         job_tx.try_send(job(2)).expect("queue a second job");
         job_tx.try_send(job(3)).expect("queue a third job");
 
@@ -3732,7 +3718,7 @@ mod tests {
     fn next_seed_carries_a_job_over_and_ends_on_a_closed_channel() {
         let (job_tx, mut job_rx) = channel::<StreamJob>(4);
         let (res_tx, _res_rx) = channel::<StreamResult>(4);
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0, DEFAULT_MSA_LANE).unwrap();
+        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, 0).unwrap();
         drop(job_tx);
         let cancel = CancelToken::default();
         let mut feed = Feed {

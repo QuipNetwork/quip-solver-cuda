@@ -74,7 +74,7 @@ pub enum BenchAction {
 /// MSA path selected for an isolated benchmark.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsaPath {
-    /// Plan normally, using the default lane for weighted jobs.
+    /// Plan normally. A weighted job takes the lane its colour classes select.
     Auto,
     /// Force the weighted integer lane, including for unit models.
     WeightedI32,

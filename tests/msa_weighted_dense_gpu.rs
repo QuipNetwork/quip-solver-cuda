@@ -531,3 +531,51 @@ fn print_kernel_time_by_degree() {
         );
     }
 }
+
+/// The measurement behind `capacity::msa_weighted_lane`. `copies` disjoint
+/// copies of `K_n` give colour classes of `copies` spins at degree `n - 1`.
+/// Prints one line for each size and asserts nothing: the benchmark page
+/// records the table.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn print_lane_time_by_class_size() {
+    const VALS: [f64; 6] = [-2.0, -1.25, -0.5, 0.25, 1.0, 1.75];
+    for (n, reads) in [(6usize, 64usize), (20, 64), (20, 128), (20, 1024)] {
+        for copies in [1usize, 2, 4, 8, 16, 32, 64, 128] {
+            if reads == 1024 && copies > 8 {
+                continue;
+            }
+            let mut edges = Vec::new();
+            for c in 0..copies {
+                for u in 0..n {
+                    for v in (u + 1)..n {
+                        edges.push((c * n + u, c * n + v));
+                    }
+                }
+            }
+            let j = (0..edges.len()).map(|k| VALS[(k * 7 + 2) % 6]).collect();
+            let h = (0..n * copies).map(|i| VALS[(i * 5 + 1) % 6]).collect();
+            let g = IsingGraph::new(h, j, edges);
+            let params = anneal(reads, 1000);
+            let time = |lane| {
+                (0..5)
+                    .map(|_| {
+                        bench_one(device(KernelKind::Msa), &g, &params, KernelKind::Msa, lane)
+                            .expect("run")
+                            .1
+                            .kernel_ns
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let i = time(Some(MsaLane::I32));
+            let f = time(Some(MsaLane::F32));
+            eprintln!(
+                "degree {} reads {reads} class {copies} words {}: i32 {i} ns, f32 {f} ns",
+                n - 1,
+                reads.div_ceil(64)
+            );
+        }
+    }
+}

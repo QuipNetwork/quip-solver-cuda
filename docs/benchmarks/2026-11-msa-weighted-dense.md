@@ -45,7 +45,7 @@ The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give
 | Branch, I32 lane | 119.1 µs | −48,961.375 |
 | Branch, F32 lane | 138.5 µs | −48,986.125 |
 
-The F32 lane is the default lane. The I32 lane is slower on each dense model of the next table, and faster on this sparse cell.
+The I32 lane is slower on each dense model of the next table, and faster on this sparse cell. [Lane selection](#lane-selection) gives the cause.
 
 ### Kernel time by degree
 
@@ -65,6 +65,30 @@ The F32 lane is the default lane. The I32 lane is slower on each dense model of 
 
 `MSA` is faster than `SA` from degree 15. Below degree 15 `MSA` is slower at 64 reads.
 The degree limit of the weighted kernel is 60.
+
+### Lane selection
+
+The size of a color class sets the faster lane, and the degree does not.
+The kernel runs one thread for each lane while a class times the count of replica words is at most 4. In a larger class, one thread tests 8 to 64 lanes.
+The I32 lane takes four lanes from one draw word, and the F32 lane takes two.
+
+The model is `c` separate copies of `K_n`, which gives color classes of `c` spins at degree `n − 1`.
+The run uses 64 reads and 1,000 sweeps. Each time is the lowest of five runs, in milliseconds.
+
+| Class size | Degree 5 I32 | Degree 5 F32 | Degree 19 I32 | Degree 19 F32 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.8 | 3.5 | 16.7 | 16.3 |
+| 2 | 3.9 | 3.6 | 17.6 | 17.2 |
+| 4 | 4.2 | 3.9 | 20.0 | 19.5 |
+| 8 | 10.5 | 10.8 | 35.1 | 36.7 |
+| 16 | 10.6 | 10.9 | 35.6 | 37.1 |
+| 32 | 15.1 | 15.8 | 51.2 | 53.5 |
+| 64 | 15.8 | 17.3 | 62.8 | 67.8 |
+| 128 | 18.3 | 21.3 | 80.8 | 90.5 |
+
+More reads move the boundary by the count of words. At 128 reads the F32 lane is faster to a class size of 2. At 1,024 reads the I32 lane is faster at each class size.
+The solver selects F32 where the largest class times the count of words is at most 4, and I32 for each other model.
+A caller of `bench run` can force a lane with `--msa-path`.
 
 ### Best energy past degree 20
 
