@@ -45,7 +45,7 @@ The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give
 | Branch, I32 lane | 119.1 µs | −48,961.375 |
 | Branch, F32 lane | 138.5 µs | −48,986.125 |
 
-The F32 lane is the default lane. It is faster than the I32 lane on every dense model of the next table, and slower on this sparse cell.
+The F32 lane is the default lane. The I32 lane is slower on each dense model of the next table, and faster on this sparse cell.
 
 ### Kernel time by degree
 
