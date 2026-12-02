@@ -4,7 +4,7 @@
 use quip_protocol::scoring::energy_milli;
 use quip_solver_cuda::cuda_device::{CudaDevice, MsaLane};
 use quip_solver_cuda::sampler::{sample_ising, SampleError};
-use quip_solver_cuda::streaming::{bench_one, max_reads};
+use quip_solver_cuda::streaming::bench_one;
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams, SamplerResult};
 use serial_test::serial;
 use std::collections::HashSet;
@@ -44,14 +44,9 @@ fn distinct(reads: &[SamplerResult]) -> usize {
     reads.iter().map(|r| &r.spins).collect::<HashSet<_>>().len()
 }
 
-/// 64 reads, and 128 where the device holds two replica words.
+/// One and two replica words.
 fn read_counts() -> Vec<usize> {
-    let dev = device(KernelKind::Msa);
-    if max_reads(KernelKind::Msa, dev.msa_replica_words) >= 128 {
-        vec![64, 128]
-    } else {
-        vec![64]
-    }
+    vec![64, 128]
 }
 
 /// Lowest energy over all 2^n states, in milli. n <= 16.
@@ -395,32 +390,26 @@ fn a_small_model_serves_1024_reads_from_one_block() {
     );
 }
 
-/// A model that holds two words still serves 128 reads at most.
+/// A model whose state does not hold the requested words is refused. It is
+/// not run at fewer reads, because a session reports the requested count.
 #[test]
 #[serial]
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn a_large_model_keeps_its_two_word_cap() {
+fn a_large_model_refuses_reads_its_state_does_not_hold() {
     let n = 4000;
     let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
     let g = IsingGraph::new(vec![0.5; n], vec![-0.75; n], edges);
-    let params = SampleParams {
-        num_reads: 1024,
-        num_sweeps: 64,
-        ..SampleParams::default()
+    let run = |num_reads| {
+        let params = SampleParams {
+            num_reads,
+            num_sweeps: 64,
+            ..SampleParams::default()
+        };
+        sample_ising(device(KernelKind::Msa), &g, &params, KernelKind::Msa)
     };
-    let reads = sample_ising(device(KernelKind::Msa), &g, &params, KernelKind::Msa).expect("runs");
-    let cap = usize::try_from(max_reads(
-        KernelKind::Msa,
-        device(KernelKind::Msa).msa_replica_words,
-    ))
-    .unwrap();
-    // 128 on a 99 KB part. A part with more shared memory holds more words,
-    // but 4,000 spins at 16 words need 520 KB.
-    assert!(
-        reads.len() >= cap && reads.len() < 1024 && reads.len().is_multiple_of(64),
-        "{} reads",
-        reads.len()
-    );
+    // 4,000 spins at 16 words need 520 KB of shared memory.
+    assert!(matches!(run(1024), Err(SampleError::Unsupported(_))));
+    assert_eq!(run(64).expect("one word fits").len(), 64);
 }
 
 /// Every replica word of a job above 128 reads anneals. A ring of 40 spins

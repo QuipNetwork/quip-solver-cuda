@@ -394,13 +394,13 @@ pub struct CudaDevice {
     /// sessions against it; `capacity::msa_budget` derives `max_nodes` from
     /// it when the process runs msa.
     pub(crate) msa_dynamic_shared_bytes: usize,
-    /// Replica words per spin msa sessions on this device may allocate, from
-    /// [`capacity::msa_replica_words`] at [`Self::max_nodes`]. Two on a card
-    /// whose opt-in shared memory holds the state at 128 reads, one on a card
-    /// that only holds 64. Meaningless when the process runs SA or Gibbs.
+    /// Replica words per spin an msa session holds at [`Self::max_nodes`],
+    /// from [`capacity::msa_replica_words`]. Two on a card whose opt-in
+    /// shared memory holds that state at 128 reads, one on a card that only
+    /// holds 64. Meaningless when the process runs SA or Gibbs.
     ///
-    /// `streaming::algo_limits` reads it for the per-nonce read cap, so the
-    /// envelope this miner declares matches what the device can hold.
+    /// The identity pins the reads of an adapted job at this count. A job
+    /// that states its own count is sized by its model.
     pub msa_replica_words: usize,
     /// SMs on this device (`launch_self_feeding`'s `num_kernels` budget).
     pub max_sms: usize,

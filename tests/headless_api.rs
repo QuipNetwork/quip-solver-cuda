@@ -16,16 +16,15 @@ use quip_solver_cuda::{
     cuda_gibbs_identity, cuda_msa_identity, cuda_sa_identity, IsingGraph, KernelKind,
 };
 
-/// Read cap advertised by the streaming driver (kernel block size for SA).
-/// msa scales with the replica words its device holds; SA and Gibbs do not.
+/// Read cap a binary gives core: one block of threads for SA and Gibbs, and
+/// 16 replica words for msa where shared memory holds them for one spin.
 #[test]
-fn max_reads_is_the_kernel_read_cap() {
-    assert_eq!(max_reads(KernelKind::Sa, MSA_REPLICA_WORDS), 256);
-    assert_eq!(max_reads(KernelKind::Gibbs, MSA_REPLICA_WORDS), 256);
-    assert_eq!(max_reads(KernelKind::Msa, MSA_REPLICA_WORDS), 128);
-    assert_eq!(max_reads(KernelKind::Sa, 1), 256);
-    assert_eq!(max_reads(KernelKind::Gibbs, 1), 256);
-    assert_eq!(max_reads(KernelKind::Msa, 1), 64);
+fn max_reads_is_the_most_any_job_gets() {
+    assert_eq!(max_reads(KernelKind::Sa, 0), 256);
+    assert_eq!(max_reads(KernelKind::Gibbs, 0), 256);
+    // Dynamic shared memory of a 64 KB and of a 99 KB opt-in.
+    assert_eq!(max_reads(KernelKind::Msa, 65_520), 1024);
+    assert_eq!(max_reads(KernelKind::Msa, 101_360), 1024);
 }
 
 /// Identity `max_nodes` must mirror whatever capacity the process resolved,
@@ -49,11 +48,11 @@ fn identities_report_the_resolved_capacity() {
     assert_eq!(cuda_gibbs_identity(32768).max_nodes, 32768);
 }
 
-/// The msa identity pins reads at the kernel's cap; the two must not drift.
+/// The msa identity pins the reads of an adapted job at two replica words.
 /// `min_reads == max_reads` is load-bearing: the adapt controller scales reads
 /// with difficulty whenever they differ, and msa wants a fixed count.
 #[test]
-fn msa_identity_reads_match_the_kernel_read_cap() {
+fn msa_identity_pins_reads_at_two_replica_words() {
     let msa = cuda_msa_identity(MSA_DEFAULT_NODES, 128);
     assert_eq!(algorithm_name(msa.algorithm), "msa");
     assert_eq!(msa.max_nodes, 5000);
@@ -62,21 +61,16 @@ fn msa_identity_reads_match_the_kernel_read_cap() {
         usize::try_from(msa.adapt.max_reads).expect("small"),
         MSA_MAX_READS
     );
-    assert_eq!(
-        max_reads(KernelKind::Msa, MSA_REPLICA_WORDS),
-        msa.adapt.max_reads
-    );
+    assert_eq!(MSA_MAX_READS, 64 * MSA_REPLICA_WORDS);
 }
 
-/// A device that only holds one replica word declares 64 reads, still pinned.
-/// Declaring 128 there would take 128-read jobs the session would clamp to 64,
-/// reporting work it did not do (quip-miner-cuda-9p5).
+/// A device that only holds one replica word at its node capacity declares 64
+/// reads for an adapted job, still pinned (quip-miner-cuda-9p5).
 #[test]
 fn msa_identity_declares_the_one_word_read_cap() {
     let turing = cuda_msa_identity(MSA_DEFAULT_NODES, 64);
     assert_eq!(turing.adapt.min_reads, 64);
     assert_eq!(turing.adapt.max_reads, 64);
-    assert_eq!(max_reads(KernelKind::Msa, 1), turing.adapt.max_reads);
     // The sweep envelope is unchanged by the word count.
     let full = cuda_msa_identity(MSA_DEFAULT_NODES, 128);
     assert_eq!(turing.adapt.min_sweeps, full.adapt.min_sweeps);

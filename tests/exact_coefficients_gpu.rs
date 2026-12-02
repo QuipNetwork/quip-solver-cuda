@@ -6,7 +6,7 @@
 use quip_protocol::scoring::energy_milli;
 use quip_solver_cuda::cuda_device::{CudaDevice, MsaLane};
 use quip_solver_cuda::sampler::{sample_ising, SampleError};
-use quip_solver_cuda::streaming::{bench_one, max_reads};
+use quip_solver_cuda::streaming::bench_one;
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams};
 use serial_test::serial;
 use std::sync::OnceLock;
@@ -143,7 +143,6 @@ fn msa_weighted_f32_reaches_quarter_and_scaled_ground_states() {
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
 fn msa_forced_weighted_lanes_solve_unit_models_at_supported_read_counts() {
     let dev = device(KernelKind::Msa);
-    let read_cap = max_reads(KernelKind::Msa, dev.msa_replica_words);
     let graph = IsingGraph::new(
         vec![0.0; 12],
         vec![1.0; 12],
@@ -151,9 +150,6 @@ fn msa_forced_weighted_lanes_solve_unit_models_at_supported_read_counts() {
     );
     for lane in [MsaLane::I32, MsaLane::F32] {
         for num_reads in [64, 128] {
-            if num_reads == 128 && read_cap < 128 {
-                continue;
-            }
             let params = SampleParams {
                 num_reads,
                 ..params()
@@ -582,6 +578,10 @@ fn dense_quarter_unit_qubo_on_the_wide_path() {
             KernelKind::Msa,
             Some(lane),
         )
+        .expect("weighted dense QUBO");
+        assert_ground_state(KernelKind::Msa, &g, &reads);
+    }
+}
 
 /// A fixed sweep order that always takes a zero-energy flip moves each domain
 /// one site for each sweep and never joins two walls. A zero-field ring has
@@ -689,8 +689,4 @@ fn msa_stream_serves_the_reads_a_model_holds_and_refuses_the_rest() {
     }
     driver.join().expect("stream driver exits");
     assert_eq!(seen, jobs.len(), "every job must report");
-}
-        .expect("weighted dense QUBO");
-        assert_ground_state(KernelKind::Msa, &g, &reads);
-    }
 }

@@ -270,10 +270,10 @@ pub const fn cuda_msa_adapt(max_reads: u32) -> quip_solver_core::adapt::AdaptBou
 /// over this cannot be launched and must reject `TooLarge` rather than clamp.
 ///
 /// `max_reads` is `capacity::msa_max_reads` at the replica words the device
-/// holds, which the binary probes with
-/// `cuda_device::probe_msa_replica_words` before this identity is built. The
-/// envelope is declared before the device opens, so a card that can only serve
-/// 64 reads must say so here rather than accept 128-read jobs it would clamp.
+/// holds at `max_nodes`, which the binary probes with
+/// `cuda_device::probe_msa_replica_words` before this identity is built. It
+/// pins the reads of an adapted job. A job that states its own count is sized
+/// by its model; see `streaming::max_reads`.
 #[must_use]
 pub fn cuda_msa_identity(max_nodes: usize, max_reads: u32) -> BackendIdentity {
     BackendIdentity {
@@ -388,7 +388,7 @@ impl Sampler for CudaSampler {
     }
 
     fn max_reads(&self) -> u32 {
-        streaming::max_reads(self.kernel, self.device.msa_replica_words)
+        streaming::max_reads(self.kernel, self.device.msa_dynamic_shared_bytes)
     }
 
     fn beta_ladder(

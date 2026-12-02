@@ -8,10 +8,9 @@
 //! for the sweep those numbers come from.
 
 use quip_solver_cuda::capacity::GIBBS_DEFAULT_NODES;
-use quip_solver_cuda::capacity::{msa_max_reads, MSA_DEFAULT_NODES, MSA_REPLICA_WORDS};
+use quip_solver_cuda::capacity::{MSA_DEFAULT_NODES, MSA_REPLICA_WORDS};
 use quip_solver_cuda::cuda_device::{probe_msa_replica_words, CudaDevice};
 use quip_solver_cuda::sampler::{sample_ising, SampleError};
-use quip_solver_cuda::streaming::max_reads;
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams};
 
 /// Pegasus P16 has 5640 nodes, above both shipped defaults (5000 / 4800).
@@ -223,10 +222,5 @@ fn the_probed_replica_words_match_the_opened_device() {
     assert!(
         (1..=MSA_REPLICA_WORDS).contains(&probed),
         "replica words {probed} outside 1..={MSA_REPLICA_WORDS}"
-    );
-    // Reads are 64 per word, and the declared cap must equal the launch cap.
-    assert_eq!(
-        max_reads(KernelKind::Msa, probed),
-        u32::try_from(msa_max_reads(device.msa_replica_words)).expect("small"),
     );
 }

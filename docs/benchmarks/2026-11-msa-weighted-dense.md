@@ -101,7 +101,7 @@ The base refuses these models. At a raised limit, the base kernel returned one s
 
 ### More than 128 reads
 
-A weighted job of a library caller can now run 16 replica words.
+A job can now run 16 replica words where the state of its model fits.
 
 | `K_20` reads | Kernel time |
 | ---: | ---: |
@@ -126,8 +126,7 @@ These two times come from one test, which runs each size once after a warm-up.
 - On `K_20` at 64 reads, 64 of the 256 threads work in each color step.
   At 1,024 reads, 128 threads work, and each thread holds 8 lanes.
 - The kernel uses 168 registers for each thread, so a multiprocessor holds one block.
-- The binaries serve 128 reads at most, because `quip-solver-core` refuses a job that asks for more than the count in the identity.
-  The larger counts are for callers of `sample_ising` and `bench_one`.
+- A job gets at most 1,024 reads. The solver refuses a job whose model does not hold the words that it asks for.
 - The unit kernel still shares one draw between the replicas of a spin, and this work does not measure or change that.
 - A weighted kernel takes about one second longer to compile on a cold start. The caches hide this on later starts.
 - This page does not measure a launch whose jobs run different beta ladders.

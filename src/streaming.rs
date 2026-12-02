@@ -155,13 +155,7 @@ struct AlgoLimits {
     threads_per_block: u32,
 }
 
-/// `msa_replica_words` comes from
-/// [`crate::cuda_device::CudaDevice::msa_replica_words`] and is ignored for SA
-/// and Gibbs, whose read caps are block-shaped rather than shared-memory
-/// shaped. Passing it rather than reading a constant is what lets a device
-/// that only holds one replica word clamp jobs to 64 reads instead of sizing a
-/// two-word session it cannot fit (quip-miner-cuda-9p5).
-fn algo_limits(kernel: KernelKind, msa_replica_words: usize) -> AlgoLimits {
+fn algo_limits(kernel: KernelKind) -> AlgoLimits {
     match kernel {
         // 1 block (1 SM) per nonce; `if (tid < num_reads)` in a 256-thread
         // block hard-caps reads/nonce. N is capped by the kernel's
@@ -173,12 +167,12 @@ fn algo_limits(kernel: KernelKind, msa_replica_words: usize) -> AlgoLimits {
             threads_per_block: 256,
         },
         // 1 block (1 SM) per nonce, like SA. Reads are lanes of 64-bit
-        // replica words, so the cap is the words this device holds times 64:
-        // 128 where the opt-in shared memory fits two words, 64 where it
-        // fits one.
+        // replica words, and the kernel maps threads to at most
+        // `MSA_SESSION_MAX_WORDS` words. Shared memory bounds each job below
+        // that; see `job_reads`.
         KernelKind::Msa => AlgoLimits {
             sms_per_nonce: 1,
-            max_reads: capacity::msa_max_reads(msa_replica_words),
+            max_reads: capacity::msa_max_reads(capacity::MSA_SESSION_MAX_WORDS),
             threads_per_block: capacity::MSA_THREADS_PER_NONCE,
         },
         // reads/nonce isn't block-capped (work is chunked across
@@ -193,27 +187,42 @@ fn algo_limits(kernel: KernelKind, msa_replica_words: usize) -> AlgoLimits {
     }
 }
 
-/// Most reads one job of `nodes` spins gets from a session of its own. A
-/// weighted msa job sizes its replica words by the model, up to
-/// `MSA_SESSION_MAX_WORDS`. Every other job has the cap of [`max_reads`].
-fn job_max_reads(
+/// Reads per nonce of one job of `nodes` spins that asks for `requested`.
+///
+/// SA and Gibbs run one read for each thread, to the block's 256. An msa job
+/// runs the count it asks for in whole 64-read words. The session reports the
+/// requested count, so an msa job whose words do not fit the device's shared
+/// memory is refused instead of run at fewer reads.
+///
+/// # Errors
+///
+/// [`SampleError::Unsupported`] for an msa job that asks for more words than
+/// the kernel maps or than `nodes` spins hold.
+fn job_reads(
     device: &CudaDevice,
     kernel: KernelKind,
-    path: CoefficientPath,
     nodes: usize,
-) -> usize {
-    let cap = algo_limits(kernel, device.msa_replica_words).max_reads;
-    if kernel != KernelKind::Msa || path != CoefficientPath::Wide {
-        return cap;
+    requested: usize,
+) -> Result<usize, SampleError> {
+    let reads = requested.max(1);
+    if kernel != KernelKind::Msa {
+        return Ok(reads.min(algo_limits(kernel).max_reads));
     }
-    capacity::msa_session_words(device.msa_dynamic_shared_bytes, nodes, usize::MAX)
-        .map_or(cap, |words| words * capacity::MSA_LANES)
+    let held = capacity::msa_session_words(device.msa_dynamic_shared_bytes, nodes, reads)
+        .map_or(0, capacity::msa_max_reads);
+    if reads > held {
+        return Err(SampleError::Unsupported(format!(
+            "msa: {reads} reads exceed the {held} that {nodes} spins hold on this device"
+        )));
+    }
+    Ok(reads)
 }
 
-/// Backend-facing read cap for `Sampler::max_reads`. `max_nodes` is not here:
-/// it is resolved per process from `--max-nodes` and the device, then carried
-/// on [`crate::cuda_device::CudaDevice::max_nodes`] and reported through
-/// [`crate::cuda_sa_identity`] / [`crate::cuda_gibbs_identity`].
+/// Backend-facing read cap for `Sampler::max_reads`: the most any job gets.
+/// SA and Gibbs are held to one 256-thread block. msa gets 64 reads for each
+/// replica word, up to the 16 words the kernel maps, where
+/// `msa_dynamic_shared_bytes` of shared memory hold that state for one spin.
+/// A larger model holds fewer words, and its session refuses the job.
 ///
 /// # Examples
 ///
@@ -221,21 +230,20 @@ fn job_max_reads(
 /// use quip_solver_cuda::streaming::max_reads;
 /// use quip_solver_cuda::KernelKind;
 ///
-/// // SA and Gibbs are held to one 256-thread block's worth of reads and
-/// // ignore the word count; msa gets 64 reads per replica word its device
-/// // holds.
-/// assert_eq!(max_reads(KernelKind::Sa, 2), 256);
-/// assert_eq!(max_reads(KernelKind::Gibbs, 2), 256);
-/// assert_eq!(max_reads(KernelKind::Msa, 2), 128);
-/// assert_eq!(max_reads(KernelKind::Msa, 1), 64);
+/// assert_eq!(max_reads(KernelKind::Sa, 0), 256);
+/// assert_eq!(max_reads(KernelKind::Gibbs, 0), 256);
+/// // A 64 KB and a 99 KB opt-in both hold 16 words of a small model.
+/// assert_eq!(max_reads(KernelKind::Msa, 65_520), 1024);
+/// assert_eq!(max_reads(KernelKind::Msa, 101_360), 1024);
 /// ```
 #[must_use]
-// Bounded by 256 for SA/Gibbs and by 64 times the replica words for msa, whose
-// word count `capacity::msa_replica_words` caps at MSA_REPLICA_WORDS. Both are
-// far inside u32, so this is a width change and not a narrowing.
-#[allow(clippy::cast_possible_truncation)]
-pub fn max_reads(kernel: KernelKind, msa_replica_words: usize) -> u32 {
-    algo_limits(kernel, msa_replica_words).max_reads as u32
+pub fn max_reads(kernel: KernelKind, msa_dynamic_shared_bytes: usize) -> u32 {
+    let reads = match kernel {
+        KernelKind::Msa => capacity::msa_session_words(msa_dynamic_shared_bytes, 1, usize::MAX)
+            .map_or(0, capacity::msa_max_reads),
+        KernelKind::Sa | KernelKind::Gibbs => algo_limits(kernel).max_reads,
+    };
+    u32::try_from(reads).unwrap_or(u32::MAX)
 }
 
 fn tile_i32(src: &[i32], times: usize) -> Vec<i32> {
@@ -579,14 +587,13 @@ fn build_msa_state(
         )));
     }
     // One 64-lane word per 64 reads. The caller capped `reads_per_nonce` at
-    // 64 times a power of two, so this is a power of two, which the kernel's
-    // thread-to-word mask requires: 1 or 2 on the unit kernel, up to
-    // `MSA_SESSION_MAX_WORDS` on the weighted ones.
+    // `MSA_SESSION_MAX_WORDS` words, and `msa_words` rounds up to a power of
+    // two, which the kernel's thread-to-word mask requires.
     let words = capacity::msa_words(reads_per_nonce);
     let shared = capacity::msa_shared_bytes(topology.n, words);
-    // Defense in depth, as the `n > device.max_nodes` guard in `build`: the
-    // node ceiling was resolved for two words at open, so this fires only
-    // if that derivation and this footprint drift apart.
+    // Defense in depth, as the `n > device.max_nodes` guard in `build`:
+    // `job_reads` refused a job whose words do not fit, so this fires only
+    // if that check and this footprint drift apart.
     if shared > device.msa_dynamic_shared_bytes {
         return Err(SampleError::GraphTooLarge {
             n: topology.n,
@@ -705,7 +712,7 @@ fn build_algo_state(
     num_nonces: usize,
     reads_per_nonce: usize,
 ) -> Result<AlgoState, SampleError> {
-    let limits = algo_limits(kernel, device.msa_replica_words);
+    let limits = algo_limits(kernel);
     match kernel {
         KernelKind::Msa => build_msa_state(
             device,
@@ -1244,7 +1251,7 @@ impl<'a> SelfFeedingSession<'a> {
     ) -> Result<(), SampleError> {
         let _span = trace_span!("launch", active_nonces).entered();
         self.active_nonces = active_nonces;
-        let limits = algo_limits(self.kernel, self.device.msa_replica_words);
+        let limits = algo_limits(self.kernel);
         let blocks = active_nonces * limits.sms_per_nonce;
         let num_blocks = u32::try_from(blocks).map_err(|_| {
             SampleError::Driver(format!(
@@ -1665,11 +1672,7 @@ pub fn sample_one(
             .collect());
     }
 
-    let reads_per_nonce =
-        params
-            .num_reads
-            .max(1)
-            .min(job_max_reads(device, kernel, plan.path, graph.h.len()));
+    let reads_per_nonce = job_reads(device, kernel, n, params.num_reads)?;
     let (beta, sweeps_per_beta) = build_beta_schedule(
         graph,
         params.num_sweeps,
@@ -1813,11 +1816,7 @@ pub fn bench_one(
             .collect();
         return Ok((empty, DeviceTimings::default()));
     }
-    let reads_per_nonce =
-        params
-            .num_reads
-            .max(1)
-            .min(job_max_reads(device, kernel, plan.path, graph.h.len()));
+    let reads_per_nonce = job_reads(device, kernel, n, params.num_reads)?;
     let (beta, sweeps_per_beta) = build_beta_schedule(
         graph,
         params.num_sweeps,
@@ -2048,7 +2047,7 @@ impl SlotState {
 /// ```
 #[must_use]
 pub fn stream_width(device: &CudaDevice, kernel: KernelKind) -> usize {
-    (device.max_sms / algo_limits(kernel, device.msa_replica_words).sms_per_nonce).max(1)
+    (device.max_sms / algo_limits(kernel).sms_per_nonce).max(1)
 }
 
 enum Pull {
@@ -2605,14 +2604,15 @@ fn run_session(
     ctx: &mut DriverContext<'_>,
 ) -> Option<StreamJob> {
     let watermark = seed.watermark;
-    let limits = algo_limits(kernel, device.msa_replica_words);
-    let reads_per_nonce = seed.params.num_reads.max(1).min(limits.max_reads);
-    let key = match SessionKey::seed(
-        &seed,
-        reads_per_nonce,
+    let key = match job_reads(
+        device,
         kernel,
-        wide_max_nodes(device, kernel),
-    ) {
+        seed.graph.num_nodes(),
+        seed.params.num_reads,
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|reads| SessionKey::seed(&seed, reads, kernel, wide_max_nodes(device, kernel)))
+    {
         Ok(key) => key,
         Err(why) => {
             eprintln!("quip-solver-cuda: refusing job: {why}");
@@ -2655,7 +2655,7 @@ fn run_session(
         kernel,
         topology,
         width,
-        reads_per_nonce,
+        key.reads_per_nonce,
         num_betas,
         key.plan,
     ) {
@@ -3459,51 +3459,38 @@ mod tests {
     fn algo_limits_match_the_kernels_fixed_size_arrays() {
         // SA: one block per nonce. N is bounded by the resolved capacity on
         // the device, not by this table.
-        let sa = algo_limits(KernelKind::Sa, crate::capacity::MSA_REPLICA_WORDS);
+        let sa = algo_limits(KernelKind::Sa);
         assert_eq!(sa.sms_per_nonce, 1);
         assert_eq!(sa.max_reads, 256);
         assert_eq!(sa.threads_per_block, 256);
 
-        // msa: one block per nonce, 64 reads per 64-lane replica word. A
-        // device that holds two words serves 128 reads, one word serves 64.
-        let msa = algo_limits(KernelKind::Msa, crate::capacity::MSA_REPLICA_WORDS);
+        // msa: one block per nonce, 64 reads for each of up to 16 words.
+        let msa = algo_limits(KernelKind::Msa);
         assert_eq!(msa.sms_per_nonce, 1);
-        assert_eq!(msa.max_reads, 128);
+        assert_eq!(msa.max_reads, 1024);
         assert_eq!(
             msa.threads_per_block,
             crate::capacity::MSA_THREADS_PER_NONCE
         );
 
-        let turing = algo_limits(KernelKind::Msa, 1);
-        assert_eq!(turing.max_reads, 64);
-        assert_eq!(turing.sms_per_nonce, 1);
-        assert_eq!(
-            turing.threads_per_block,
-            crate::capacity::MSA_THREADS_PER_NONCE
-        );
-
-        // SA and Gibbs ignore the replica-word count entirely.
-        assert_eq!(algo_limits(KernelKind::Sa, 1).max_reads, 256);
-        assert_eq!(algo_limits(KernelKind::Gibbs, 1).max_reads, 256);
-
         // Gibbs: four blocks per nonce.
-        let gibbs = algo_limits(KernelKind::Gibbs, crate::capacity::MSA_REPLICA_WORDS);
+        let gibbs = algo_limits(KernelKind::Gibbs);
         assert_eq!(gibbs.sms_per_nonce, 4);
         assert_eq!(gibbs.max_reads, 256);
         assert_eq!(gibbs.threads_per_block, 256);
     }
 
+    /// The read cap a binary gives core is the most any job gets. Shared
+    /// memory lowers it only on a device that cannot hold 16 words of one spin.
     #[test]
-    fn max_reads_mirrors_algo_limits_for_each_kernel() {
-        for words in [1, crate::capacity::MSA_REPLICA_WORDS] {
-            for kernel in [KernelKind::Sa, KernelKind::Msa, KernelKind::Gibbs] {
-                assert_eq!(
-                    max_reads(kernel, words),
-                    algo_limits(kernel, words).max_reads as u32,
-                    "{kernel:?} at {words} replica words"
-                );
-            }
-        }
+    fn max_reads_is_the_most_any_job_gets() {
+        assert_eq!(max_reads(KernelKind::Sa, 0), 256);
+        assert_eq!(max_reads(KernelKind::Gibbs, 0), 256);
+        let fixed = crate::capacity::MSA_FIXED_SHARED_BYTES;
+        assert_eq!(max_reads(KernelKind::Msa, fixed + 16 * 8), 1024);
+        assert_eq!(max_reads(KernelKind::Msa, fixed + 16 * 8 - 1), 512);
+        assert_eq!(max_reads(KernelKind::Msa, fixed + 8), 64);
+        assert_eq!(max_reads(KernelKind::Msa, fixed), 0);
     }
 
     #[test]

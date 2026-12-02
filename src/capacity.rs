@@ -274,10 +274,10 @@ pub fn msa_budget(dynamic_shared_bytes: usize, words: usize) -> usize {
     dynamic_shared_bytes.saturating_sub(MSA_FIXED_SHARED_BYTES) / per_node
 }
 
-/// Most replica words per spin one weighted msa job runs: 1,024 reads.
+/// Most replica words per spin one msa job runs: 1,024 reads.
 pub const MSA_SESSION_MAX_WORDS: usize = 16;
 
-/// Replica words per spin for one weighted msa job of `nodes` spins and
+/// Replica words per spin for one msa job of `nodes` spins and
 /// `reads` reads: the smallest power of two that holds the reads at 64 for
 /// each word, lowered to the largest power of two, of at most
 /// [`MSA_SESSION_MAX_WORDS`], whose state fits `dynamic_shared_bytes`.

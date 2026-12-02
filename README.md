@@ -25,9 +25,11 @@ lower architecture and loads through the driver's forward-compatible PTX JIT.
 (`make test-archs`). The host scores energies with the canonical
 `quip_protocol::scoring::energy_milli` so results match consensus.
 `quip-cuda-msa` sizes its spin state against the opt-in shared memory per
-block. A device with at least 96 KB holds two replica words per spin and serves
-128 reads. Turing (sm_75, 64 KB) holds one word and serves 64 reads. The miner
-declares the read count it can serve when it starts.
+block. A device with at least 96 KB holds two replica words per spin at the
+default node capacity, which is 128 reads. Turing (sm_75, 64 KB) holds one
+word, which is 64 reads. The miner declares that count for adapted jobs when it
+starts. A job that states its own read count gets that count where the state of
+its model fits.
 
 ## Binaries
 
@@ -57,10 +59,10 @@ The local field bound is the largest of these sums.
   Its accept decision uses integers only, so the same seed gives the same decision on every GPU.
   The SA identity advertises 536,870,910 milli because `quip-solver-core` 0.0.3 `--solve` does not round coefficients (QUI-1813).
   The wide kernel cannot accept a move whose Metropolis probability is below about 7.6e-6.
-- **Gibbs:** accepts models whose absolute coefficients are at most 127 times the model's GCD step.
-  Gibbs refuses models that need a wide path.
   Both SA kernels take a flip that leaves the energy unchanged 15 times in 16.
   The sweep visits the spins in one order, so a kernel that always took such a flip moved each domain wall one site for each sweep and never joined two walls.
+- **Gibbs:** accepts models whose absolute coefficients are at most 127 times the model's GCD step.
+  Gibbs refuses models that need a wide path.
 - **MSA:** accepts models of degree at most 60.
   A salt lease stops at degree 20, as the lease section describes.
   Unit models of degree at most 20 use the unit-weight kernel.
@@ -165,15 +167,15 @@ Replica words fall back from two to one when the device cannot hold the
 resolved capacity at two. The read count halves with them, because each 64-bit
 word carries 64 replicas. Turing is the case this serves. A 4577-spin topology
 needs 73232 bytes at two words and 36616 at one, under a 64 KB ceiling. The
-miner then pins reads at the resolved count, so no job asks for more than the
-device holds.
+miner then pins the reads of an adapted job at the resolved count.
 
-A weighted job that a library caller runs through `sample_ising` or `bench_one`
-sizes its replica words by the model. It runs the smallest power of two of
-64-lane words that holds its reads, up to 16 words (1,024 reads) where the
-shared memory holds the model at that count. A model of at most 723 spins
-holds 16 words on a 99 KB part. The identity and the binaries still state the
-count for the largest model, so mining and leases do not change.
+A job that states its own read count sizes its replica words by its model. It
+runs the smallest power of two of 64-lane words that holds its reads, up to 16
+words (1,024 reads). A model of at most 723 spins holds 16 words on a 99 KB
+part. The miner refuses a job whose model does not hold the words it asks for,
+with a capacity error. It does not run the job at fewer reads, because a result
+reports the requested count. The identity still pins the reads of adapted jobs
+and leases at the count for the node capacity, so mining does not change.
 
 Two host-side changes came with it and apply to `quip-cuda-sa` too:
 
