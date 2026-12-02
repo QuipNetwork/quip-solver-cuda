@@ -331,29 +331,55 @@ async fn missing_target_and_topology_mismatch_reject_with_refunds() {
     assert_eq!(s.log.refunds(), 2);
 }
 
+/// A star whose centre has `degree` neighbours.
+fn star(degree: u32) -> quip_solver_core::quip_proto::v1::Topology {
+    let (mut topology, _) = ring(degree + 1, RING_A);
+    topology.edges = Some(EdgeList {
+        u: vec![0; usize::try_from(degree).unwrap()],
+        v: (1..=degree).collect(),
+    });
+    topology
+}
+
+/// Degree 21 is past the unit kernel and the screen. The full solve runs the
+/// weighted kernel on each salt.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires CUDA device 0"]
-async fn degree_twenty_one_lease_returns_capacity_without_faulting() {
+async fn degree_twenty_one_lease_takes_direct_and_verifies() {
     let mut s = start("").await;
-    let (mut topology, _) = ring(22, RING_A);
-    topology.edges = Some(EdgeList {
-        u: vec![0; 21],
-        v: (1..22).collect(),
-    });
+    let topology = star(21);
+    let view = TopologyView::from_proto(&topology).unwrap();
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(target(i64::MAX, 32)))
         .await;
-    s.send(coord_msg::Msg::Job(lease(b"degree-21", 3, RING_A, 0, 8)))
-        .await;
-    // Core 0.0.3 closes non-fatal backend lease errors with a zero-salt
-    // summary and one refund, rather than sending a Reject frame.
+    let job = lease(b"degree-21", 3, RING_A, 0, 8);
+    let spec = generator(&job);
+    s.send(coord_msg::Msg::Job(job)).await;
     finish(&mut s, b"degree-21").await;
-    assert_eq!(s.log.done(b"degree-21").unwrap().salts_done, 0);
+    verify(&s, b"degree-21", &spec, &view, 8);
+    assert_eq!(s.log.results_for(b"degree-21").len(), 8);
+    assert_eq!(s.shutdown(2000).await, 0);
+    assert!(s.stderr().contains("Direct"), "{}", s.stderr());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires CUDA device 0"]
+async fn degree_sixty_one_lease_returns_capacity_without_faulting() {
+    let mut s = start("").await;
+    s.send(coord_msg::Msg::Topology(star(61))).await;
+    s.send(coord_msg::Msg::SetTarget(target(i64::MAX, 32)))
+        .await;
+    s.send(coord_msg::Msg::Job(lease(b"degree-61", 3, RING_A, 0, 8)))
+        .await;
+    // Core closes non-fatal backend lease errors with a zero-salt summary
+    // and one refund, rather than sending a Reject frame.
+    finish(&mut s, b"degree-61").await;
+    assert_eq!(s.log.done(b"degree-61").unwrap().salts_done, 0);
     assert!(s.log.results.is_empty());
     assert_eq!(s.log.refunds(), 1);
     assert_eq!(s.jobs_done().await, 0);
     assert_eq!(s.shutdown(2000).await, 0);
-    assert_eq!(s.log.done_count(b"degree-21"), 1);
+    assert_eq!(s.log.done_count(b"degree-61"), 1);
     assert_eq!(s.log.refunds(), 1);
     assert!(s.log.rejects.is_empty());
     assert!(s.log.fatal.is_none());

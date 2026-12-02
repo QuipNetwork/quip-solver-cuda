@@ -22,13 +22,15 @@ fn check_capacity(topology: &TopologyView, max_nodes: usize) -> Result<(), Sampl
     }
     // Use the full solver's CSR degree calculation. Coefficients do not
     // affect admission, and the field vector supplies only the node count.
+    // Past the unit kernel's degree the full solve runs the weighted kernel,
+    // and the screen reports the topology as not screenable.
     let graph = IsingGraph::new(
         vec![0.0; topology.num_nodes],
         Vec::new(),
         topology.edges.clone(),
     );
     if crate::topology::SelfFeedingTopology::build(&graph).max_degree()
-        > crate::capacity::MSA_MAX_DEGREE
+        > crate::capacity::MSA_WEIGHTED_MAX_DEGREE
     {
         return Err(SampleError::Capacity);
     }
@@ -487,26 +489,30 @@ mod tests {
     use super::*;
     use quip_solver_core::Sampler;
 
+    /// The full solve takes a lease model on the weighted kernel past the
+    /// unit kernel's degree, so admission follows the weighted limit.
     #[test]
     fn capacity_check_uses_full_msa_degree_and_opened_node_limits() {
+        let limit = crate::capacity::MSA_WEIGHTED_MAX_DEGREE;
+        let nodes = limit + 2;
         let mut topology = TopologyView {
-            num_nodes: 22,
-            edges: (1..22).map(|node| (0, node)).collect(),
+            num_nodes: nodes,
+            edges: (1..nodes).map(|node| (0, node)).collect(),
             allowed_h_milli: vec![0],
             allowed_j_milli: vec![-1000, 1000],
         };
         assert!(matches!(
-            check_capacity(&topology, 22),
+            check_capacity(&topology, nodes),
             Err(SampleError::Capacity)
         ));
         topology.edges.pop();
-        assert!(check_capacity(&topology, 22).is_ok());
+        assert!(check_capacity(&topology, nodes).is_ok());
         assert!(matches!(
-            check_capacity(&topology, 21),
+            check_capacity(&topology, nodes - 1),
             Err(SampleError::Capacity)
         ));
-        topology.num_nodes = 21;
-        assert!(check_capacity(&topology, 21).is_ok());
+        topology.num_nodes = nodes - 1;
+        assert!(check_capacity(&topology, nodes - 1).is_ok());
     }
 
     #[test]

@@ -195,11 +195,9 @@ The full solve runs the beta ladder of the session. The probe keeps its own fixe
 
 The probe requires zero fields, both −1000 and +1000 milli couplings, degree
 at most 20, and a topology that fits the device's shared memory.
-Other supported models of degree at most 20 use Direct mode, which fully solves every salt.
-This includes weighted models and the production topology on Turing's 64 KB budget.
-A lease on a topology of degree 21 to 60 fails with a capacity error.
-The identity states one degree limit, 60, so the coordinator admits that lease
-and the solver refuses it. Send a model of that degree as a job.
+Other supported models use Direct mode, which fully solves every salt.
+This includes weighted models, topologies of degree 21 to 60, and the production topology on Turing's 64 KB budget.
+A lease on a topology of degree greater than 60 fails with a capacity error.
 SA and Gibbs solve jobs sent by the coordinator.
 
 Plain stream sessions do not take the lease turn. A sustained full-width plain
