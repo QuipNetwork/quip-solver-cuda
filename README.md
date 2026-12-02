@@ -59,6 +59,8 @@ The local field bound is the largest of these sums.
   The wide kernel cannot accept a move whose Metropolis probability is below about 7.6e-6.
 - **Gibbs:** accepts models whose absolute coefficients are at most 127 times the model's GCD step.
   Gibbs refuses models that need a wide path.
+  Both SA kernels take a flip that leaves the energy unchanged 15 times in 16.
+  The sweep visits the spins in one order, so a kernel that always took such a flip moved each domain wall one site for each sweep and never joined two walls.
 - **MSA:** accepts models of degree at most 60.
   A salt lease stops at degree 20, as the lease section describes.
   Unit models of degree at most 20 use the unit-weight kernel.

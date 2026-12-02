@@ -60,8 +60,7 @@
 #define RNG_SCALE 2.32830643653869628906e-10f  // 1.0f / 2^32
 
 // Coefficient width. The default build is the int8 kernel every mining job
-// runs, and its preprocessed source is byte-for-byte today's: each typedef
-// below names the type the line used before. -DQUIP_SA_WIDE builds the
+// runs. -DQUIP_SA_WIDE builds the
 // exact fixed-point fallback (src/coefficients.rs, src/accept_table.rs):
 // i32 coefficients and delta, and an integer-only Metropolis test.
 #ifdef QUIP_SA_WIDE
@@ -88,6 +87,18 @@ __device__ unsigned int xorshift32(unsigned int &state) {
     x ^= x << 5;
     state = x;
     return x;
+}
+
+// Whether to take a flip that leaves the energy unchanged: 15 times in 16.
+// The sweep visits the spins in a fixed order, so taking each such flip moves
+// a domain wall one site for each sweep and never joins two walls. A model
+// with zero-energy flips, such as a zero-field ring, then keeps the energy of
+// its start state on any ladder. Any probability below one keeps detailed
+// balance, which constrains only the ratio of a flip to its reverse. A value
+// near one keeps the free moves that a frustrated model anneals by: one half
+// measured worse on the Advantage2 corpus.
+__device__ bool zero_delta_flip(unsigned int &state) {
+    return (xorshift32(state) >> 28) != 0;
 }
 
 // Bit-packing helpers for output
@@ -344,8 +355,10 @@ __global__ void cuda_sa_self_feeding(
                             continue;
                         }
                         bool flip_spin = false;
-                        if (de <= 0) {
+                        if (de < 0) {
                             flip_spin = true;
+                        } else if (de == 0) {
+                            flip_spin = zero_delta_flip(rng_state);
                         } else {
                             const unsigned int r = xorshift32(rng_state);
                             flip_spin =
@@ -358,8 +371,10 @@ __global__ void cuda_sa_self_feeding(
                         }
                         bool flip_spin = false;
 
-                        if (de <= 0) {
+                        if (de < 0) {
                             flip_spin = true;
+                        } else if (de == 0) {
+                            flip_spin = zero_delta_flip(rng_state);
                         } else {
                             const float accept_prob =
                                 __expf(

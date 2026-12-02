@@ -582,6 +582,114 @@ fn dense_quarter_unit_qubo_on_the_wide_path() {
             KernelKind::Msa,
             Some(lane),
         )
+
+/// A fixed sweep order that always takes a zero-energy flip moves each domain
+/// one site for each sweep and never joins two walls. A zero-field ring has
+/// such a flip at each wall, so its reads then keep the energy of the start
+/// state on any ladder.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn sa_anneals_a_zero_field_ring_to_its_ground_state() {
+    let ring: Vec<(usize, usize)> = (0..12).map(|i| (i, (i + 1) % 12)).collect();
+    let unit = IsingGraph::new(vec![0.0; 12], vec![-1.0; 12], ring.clone());
+    // A separate pair with a coupling of 200 sends the model to the wide
+    // kernel and leaves the ring's zero-energy flips in place.
+    let mut edges = ring;
+    edges.push((12, 13));
+    let mut couplings = vec![-1.0; 12];
+    couplings.push(-200.0);
+    let wide = IsingGraph::new(vec![0.0; 14], couplings, edges);
+    for (name, graph) in [("unit", unit), ("wide", wide)] {
+        let ground = brute_force_min(&graph);
+        let reads = sample_ising(device(KernelKind::Sa), &graph, &params(), KernelKind::Sa)
+            .expect("solves");
+        let at_ground = reads.iter().filter(|r| r.energy_milli == ground).count();
+        assert!(
+            at_ground * 4 >= reads.len() * 3,
+            "{name}: {at_ground} of {} reads reached the ground state {ground}",
+            reads.len()
+        );
+    }
+}
+
+/// A stream job runs the reads it asks for in whole 64-read words. The solver
+/// refuses a count that the model's state cannot hold, because the session
+/// reports the count of the request.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn msa_stream_serves_the_reads_a_model_holds_and_refuses_the_rest() {
+    use quip_solver_core::{CancelToken, SampleError as WireSampleError, StreamJob, StreamOutcome};
+    use quip_solver_cuda::nvml_gov::UtilGovernor;
+    use quip_solver_cuda::streaming::run_stream;
+    use tokio::sync::mpsc::channel;
+
+    let unit_ring = |n: usize| {
+        IsingGraph::new(
+            vec![0.0; n],
+            vec![-1.0; n],
+            (0..n).map(|i| (i, (i + 1) % n)).collect::<Vec<_>>(),
+        )
+    };
+    // 5,000 spins at 16 words need 640 KB of shared memory.
+    let jobs = [
+        (unit_ring(12), 256, Some(256)),
+        (quarter_ring(12), 1024, Some(1024)),
+        (unit_ring(5000), 1024, None),
+        (unit_ring(12), 64, Some(64)),
+    ];
+    let (job_tx, job_rx) = channel::<StreamJob>(jobs.len());
+    let (res_tx, mut res_rx) = channel(jobs.len());
+    for (id, (graph, num_reads, _)) in jobs.iter().enumerate() {
+        job_tx
+            .try_send(StreamJob {
+                job_id: vec![u8::try_from(id).unwrap()],
+                graph: graph.clone(),
+                params: SampleParams {
+                    num_reads: *num_reads,
+                    ..params()
+                },
+                watermark: None,
+            })
+            .unwrap();
+    }
+    drop(job_tx);
+    let driver = std::thread::spawn(move || {
+        let dev = device(KernelKind::Msa);
+        let gov = UtilGovernor::start(&dev.pci_bus_id, 100, false);
+        run_stream(
+            dev,
+            KernelKind::Msa,
+            job_rx,
+            res_tx,
+            CancelToken::default(),
+            &gov,
+        );
+    });
+    let mut seen = 0;
+    while let Some(result) = res_rx.blocking_recv() {
+        let id = usize::from(result.job_id[0]);
+        let (graph, num_reads, served) = &jobs[id];
+        let StreamOutcome::Completed(outcome) = result.outcome else {
+            panic!("job {id} was cancelled");
+        };
+        match served {
+            Some(count) => {
+                let reads = outcome.unwrap_or_else(|e| panic!("job {id}: {e}"));
+                assert_eq!(reads.len(), *count, "job {id} asked for {num_reads} reads");
+                assert_ground_state(KernelKind::Msa, graph, &reads);
+            }
+            None => assert!(
+                matches!(outcome, Err(WireSampleError::Capacity)),
+                "job {id} must be refused for capacity"
+            ),
+        }
+        seen += 1;
+    }
+    driver.join().expect("stream driver exits");
+    assert_eq!(seen, jobs.len(), "every job must report");
+}
         .expect("weighted dense QUBO");
         assert_ground_state(KernelKind::Msa, &g, &reads);
     }
