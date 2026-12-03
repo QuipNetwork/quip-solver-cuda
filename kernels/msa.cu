@@ -176,14 +176,6 @@ typedef int msa_field_t;
 
 typedef unsigned long long u64;
 
-// xorshift64: one stream per thread, seeded from the slot seed below.
-__device__ __forceinline__ u64 xs64(u64 &s) {
-    s ^= s << 13;
-    s ^= s >> 7;
-    s ^= s << 17;
-    return s;
-}
-
 // splitmix64 finaliser, used to derive per-slot, per-thread and per-sweep
 // seeds from small integers.
 __device__ __forceinline__ u64 splitmix64(u64 x) {
@@ -191,6 +183,46 @@ __device__ __forceinline__ u64 splitmix64(u64 x) {
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
     return x ^ (x >> 31);
+}
+
+// Next draw word of a thread: two outputs of xoshiro128++ (Blackman and
+// Vigna, 2019) on the thread's own state of four 32-bit words. The period is
+// 2^128 - 1.
+// Every MSA path draws from this generator: the initial state and the
+// Metropolis draws of the sparse kernel, and the draws of the dense kernel.
+// stream_seed seeds a thread from the slot seed through splitmix64, so a seed
+// repeats its reads on one build. The reads depend on which thread updates
+// which lanes: they change with the block size and with the layout of a class.
+__device__ __forceinline__ unsigned int lane_step(
+    unsigned int &a, unsigned int &b, unsigned int &c, unsigned int &d
+) {
+    const unsigned int sum = a + d;
+    const unsigned int r = ((sum << 7) | (sum >> 25)) + a;
+    const unsigned int t = b << 9;
+    c ^= a;
+    d ^= b;
+    b ^= c;
+    a ^= d;
+    c ^= t;
+    d = (d << 11) | (d >> 21);
+    return r;
+}
+
+__device__ __forceinline__ u64 lane_draw(u64 &s0, u64 &s1) {
+    unsigned int a = (unsigned int)s0, b = (unsigned int)(s0 >> 32);
+    unsigned int c = (unsigned int)s1, d = (unsigned int)(s1 >> 32);
+    const unsigned int lo = lane_step(a, b, c, d);
+    const unsigned int hi = lane_step(a, b, c, d);
+    s0 = a | ((u64)b << 32);
+    s1 = c | ((u64)d << 32);
+    return lo | ((u64)hi << 32);
+}
+
+// State of one thread's stream. splitmix64 is a bijection and maps zero to a
+// value that is not zero, so the two words are never both zero.
+__device__ __forceinline__ void stream_seed(u64 x, u64 &s0, u64 &s1) {
+    s0 = splitmix64(x);
+    s1 = splitmix64(s0);
 }
 
 // "No node": the value that makes a sweep leave no node out.
@@ -350,37 +382,6 @@ struct MsaModel {
 };
 
 #ifdef QUIP_MSA_PACKED
-// Next draw word of a thread: two outputs of xoshiro128++ (Blackman and
-// Vigna, 2019) on the thread's own state of four 32-bit words. The period is
-// 2^128 - 1.
-// The model loop seeds the state from the slot seed through splitmix64, so a
-// seed repeats its reads on one build. The reads depend on which thread
-// updates which lanes: they change with the block size and with the layout of
-// a class.
-__device__ __forceinline__ unsigned int lane_step(
-    unsigned int &a, unsigned int &b, unsigned int &c, unsigned int &d
-) {
-    const unsigned int sum = a + d;
-    const unsigned int r = ((sum << 7) | (sum >> 25)) + a;
-    const unsigned int t = b << 9;
-    c ^= a;
-    d ^= b;
-    b ^= c;
-    a ^= d;
-    c ^= t;
-    d = (d << 11) | (d >> 21);
-    return r;
-}
-
-__device__ __forceinline__ u64 lane_draw(u64 &s0, u64 &s1) {
-    unsigned int a = (unsigned int)s0, b = (unsigned int)(s0 >> 32);
-    unsigned int c = (unsigned int)s1, d = (unsigned int)(s1 >> 32);
-    const unsigned int lo = lane_step(a, b, c, d);
-    const unsigned int hi = lane_step(a, b, c, d);
-    s0 = a | ((u64)b << 32);
-    s1 = c | ((u64)d << 32);
-    return lo | ((u64)hi << 32);
-}
 
 #ifdef QUIP_MSA_LANE_I32
 // Count of -ln(u) table entries above x: the draws k that accept a scaled
@@ -686,7 +687,7 @@ __device__ __forceinline__ u64 weighted_accept_dense(
 template <bool SPILL>
 __device__ __forceinline__ bool anneal_model(
     const MsaModel& mdl, const SpinStore<SPILL>& st,
-    u64* cut, unsigned char* row, int* s_abort, u64 rng) {
+    u64* cut, unsigned char* row, int* s_abort, u64 draw0, u64 draw1) {
     const int tid = threadIdx.x;
     const int words = mdl.words;
     // `words` is a power of two (1 or 2), so the word index is a mask.
@@ -696,11 +697,6 @@ __device__ __forceinline__ bool anneal_model(
     const int gstride = blockDim.x / words;
 #else
     const int word_shift = 31 - __clz(words);
-    // Draw stream of this thread, apart from the stream that sets the
-    // initial state. splitmix64 is a bijection and maps zero to a value that
-    // is not zero, so the two words are never both zero.
-    u64 draw0 = splitmix64(rng);
-    u64 draw1 = splitmix64(draw0);
 #ifdef QUIP_MSA_LANE_I32
     const long long* neglog_table = mdl.neglog_table;
     unsigned short* kt = (unsigned short*)cut;
@@ -729,7 +725,7 @@ __device__ __forceinline__ bool anneal_model(
     // Random initial state: every replica of every spin. Index i is spin
     // i / words, word i % words: the order the all-shared kernel wrote.
     for (int i = tid; i < total; i += blockDim.x) {
-        st.at(i / words, i & (words - 1)) = xs64(rng);
+        st.at(i / words, i & (words - 1)) = lane_draw(draw0, draw1);
     }
     __syncthreads();
 #ifdef QUIP_MSA_PACKED
@@ -766,7 +762,7 @@ __device__ __forceinline__ bool anneal_model(
         // Threshold row for this rung: each entry is the largest m with
         // u < cut[m], the geometric draw the paper shares across lanes.
         for (int i = tid; i < MSA_ROW; i += blockDim.x) {
-            u64 u = xs64(rng);
+            u64 u = lane_draw(draw0, draw1);
             int m = 0;
             if (u < cut[1]) {
                 m = 1;
@@ -1140,7 +1136,7 @@ extern "C" __global__ void cuda_msa_self_feeding(
         mdl.N = N;
         mdl.max_packed_size = max_packed_size;
         mdl.words = words;
-        // RNG: one xorshift64 stream per thread, derived from the slot seed.
+        // RNG: one xoshiro128++ stream per thread, derived from the slot seed.
         mdl.slot_seed = splitmix64(
             ((u64)base_seed << 8) ^ (u64)(nonce_id * 3 + active_slot));
 #ifdef QUIP_MSA_LANE_I32
@@ -1148,12 +1144,12 @@ extern "C" __global__ void cuda_msa_self_feeding(
         mdl.delta_cut = &delta_cut[(long long)slot_idx * num_betas];
         mdl.neglog_table = neglog_table;
 #endif
-        u64 rng = splitmix64(mdl.slot_seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull));
-        if (rng == 0) rng = 0xdeadbeefcafef00dull;
+        u64 draw0, draw1;
+        stream_seed(mdl.slot_seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull), draw0, draw1);
 
         const bool aborted = (k_shared >= N)
-            ? anneal_model<false>(mdl, all_shared, cut, row, &s_abort, rng)
-            : anneal_model<true>(mdl, split, cut, row, &s_abort, rng);
+            ? anneal_model<false>(mdl, all_shared, cut, row, &s_abort, draw0, draw1)
+            : anneal_model<true>(mdl, split, cut, row, &s_abort, draw0, draw1);
 
         // All threads done writing samples
         __syncthreads();
@@ -1304,8 +1300,8 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
         const msa_coef_t* J = slot_J_vals + (size_t)slot * N * N;
         const msa_coef_t* h = slot_h_vals + (size_t)slot * N;
         const u64 seed = splitmix64(((u64)base_seed << 8) ^ (u64)slot);
-        u64 rng = splitmix64(seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull));
-        if (rng == 0) rng = 0xdeadbeefcafef00dull;
+        u64 draw0, draw1;
+        stream_seed(seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull), draw0, draw1);
         for (int i = tid; i < N * words; i += blockDim.x) {
             state[i] = splitmix64(seed ^ ((u64)(i / words) << 2) ^ (u64)(i % words));
         }
@@ -1371,7 +1367,7 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
                         const int spin = (state[node * words + tid / 64] >> (tid % 64)) & 1ull ? -1 : 1;
                         const int delta = -2 * spin * field;
                         // Always advance once per spin, even on downhill moves.
-                        const float u = (float)((xs64(rng) >> 40) + 1ull) * (1.0f / 16777216.0f);
+                        const float u = (float)((lane_draw(draw0, draw1) >> 40) + 1ull) * (1.0f / 16777216.0f);
                         const bool flip = tid < num_reads && (delta <= 0 || u < __expf(-beta * (float)delta));
 #else
                     msa_field_t field = h[node];
@@ -1393,7 +1389,7 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
                     }
                     if (tid < replicas) {
                         LaneTest test;
-                        test.draw = xs64(rng);
+                        test.draw = lane_draw(draw0, draw1);
 #ifdef QUIP_MSA_LANE_I32
                         test.rung_beta = beta_fixed[(size_t)slot * num_betas + beta_idx];
                         test.rung_cut = delta_cut[(size_t)slot * num_betas + beta_idx];
