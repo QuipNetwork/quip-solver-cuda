@@ -16,9 +16,11 @@
 // c_ij the bit of J_ij, l_ij = c_ij ^ b_i ^ b_j is set on the replicas where
 // the bond is satisfied. Summing the d incident bonds into bit planes gives L
 // per replica, and the Metropolis test is the integer comparison
-// L <= (d + M) / 2, where M is a geometric draw shared by every replica of a
-// word, read from a per-rung threshold row at a random per-sweep offset. A
-// field h_i in {-1, 0, +1} is one more bond to a spin pinned at +1.
+// L <= (d + M) / 2, where M is a geometric draw. Each replica draws its own
+// M, bit-sliced across the 64 lanes of a word (metropolis_lanes): the paper
+// shares one M between the replicas of a word, and shared draws merge the
+// replicas into a few states (QUI-2590). A field h_i in {-1, 0, +1} is one
+// more bond to a spin pinned at +1.
 //
 // Preconditions the host enforces (streaming::build_msa_state): every spin
 // has at most MSA_MAX_DEG (62) neighbours, counted MSA_CHUNK at a time. The
@@ -83,12 +85,11 @@
 // field bond need a count up to 63; six planes hold exactly that.
 #define MSA_PLANES    6
 #define MSA_MAX_COUNT 63
-// Acceptance thresholds per rung: cut[m] for m in 0..=MSA_MAX_FIELD.
+// Shared scratch after the spin state: MSA_MAX_FIELD + 1 u64 and MSA_ROW
+// bytes (capacity::MSA_FIXED_SHARED_BYTES). The packed path keeps its
+// threshold table there (MSA_KT_LEN).
 #define MSA_MAX_FIELD 63
-// Threshold row per rung, in bytes. A power of two so the per-sweep offset
-// is a mask.
 #define MSA_ROW       8192
-#define MSA_ROW_MASK  (MSA_ROW - 1)
 // Neighbours per counting pass: one popcount21 tree takes MSA_CHUNK
 // neighbours plus the field bond. A spin of degree <= MSA_CHUNK takes one
 // pass with the inputs the single-pass kernel used.
@@ -147,8 +148,8 @@ typedef int msa_coef_t;
 #define MSA_RUNG_ARGS kt, kt_last, rung_beta, rung_cut, neglog_table
 // Entries of the per-rung threshold table. Entry g counts the draws that
 // accept a flip of cost 2 * g at this rung, so a lane test is one shared
-// load and one compare. The table uses the cut and row space, which only the
-// unit build reads.
+// load and one compare. The table uses the shared scratch after the spin
+// state.
 #define MSA_KT_LEN (((MSA_MAX_FIELD + 1) * 8 + MSA_ROW) / 2)
 // Whether the rung has a table: kt_last is zero when it has none.
 #define MSA_RUNG_TABLE (kt_last != 0u)
@@ -236,9 +237,8 @@ __device__ __forceinline__ void stream_seed(u64 x, u64 &s0, u64 &s1) {
 // the node left out waits one step, changes sublattice and meets the rest.
 // Same rule as quip-solver-cpu's sa_msc.rs (QUI-1980).
 //
-// `sweep_hash` is the per-sweep hash of the slot seed and the sweep position
-// whose low bits already give the row offset; the node comes from its high
-// half. Every thread of the block computes the same node and no RNG stream
+// `sweep_hash` is the per-sweep hash of the slot seed and the sweep position;
+// the node comes from its high half. Every thread of the block computes the same node and no RNG stream
 // moves. A second hash here measured 15% slower on an RTX 4090. A model of
 // fewer than two nodes leaves none out.
 __device__ __forceinline__ int sit_out_node(u64 sweep_hash, int w, int n) {
@@ -551,6 +551,70 @@ __device__ __forceinline__ u64 msa_flips(
 #endif
 
 #ifndef QUIP_MSA_WEIGHTED
+// Most random words one bit-sliced Bernoulli mask reads. A lane still open
+// after them is rejected, a bias of at most 2^-32 for each test.
+#define MSA_BERNOULLI_BITS 32
+
+// Acceptance cut of a flip that costs m: exp(-2 beta m) in u64 fixed point.
+__device__ __forceinline__ u64 accept_cut(float beta, int m) {
+    const double p = exp(-2.0 * (double)beta * (double)m);
+    return (p >= 1.0) ? ~0ull : (u64)(p * 18446744073709551616.0);
+}
+
+// Lanes of `care` whose own uniform falls below p / 2^64. Each lane compares
+// a uniform of its own with p bit by bit from the top bit, and each random
+// word settles about half of the lanes still open. Lanes outside `care` are
+// zero. The branch on the bits of p is the same for every thread of a rung.
+__device__ __forceinline__ u64 bernoulli_lanes(u64 p, u64 care, u64 &draw0, u64 &draw1) {
+    u64 below = 0ull;
+    u64 open = care;
+    for (int b = 63; b > 63 - MSA_BERNOULLI_BITS && open != 0ull; --b) {
+        const u64 r = lane_draw(draw0, draw1);
+        if ((p >> b) & 1ull) {
+            below |= open & ~r;
+            open &= r;
+        } else {
+            open &= ~r;
+        }
+    }
+    return below;
+}
+
+// MANDATORY: every lane draws for itself. Lanes that share a draw make the
+// same move in the same state, so replicas merge and a job returns a few
+// distinct reads (QUI-2590; tests/rng_streams_gpu.rs).
+//
+// Lanes that flip. `planes` holds the satisfied count L of each lane and d
+// is the bond count, field included. A flip costs c = 2L - d steps of
+// 2 beta: lanes with c <= 0 flip, and a lane with c > 0 flips with
+// probability q^c, q = exp(-2 beta), that is after c Bernoulli(q) successes
+// in a row. The costs of one spin step by two, so after the first step each
+// step takes one Bernoulli(q^2) mask. The walk stops when no lane is left.
+__device__ __forceinline__ u64 metropolis_lanes(
+    const u64* planes, int d, u64 q1, u64 q2, u64 &draw0, u64 &draw1) {
+    const int half = d >> 1;
+    u64 settled = le_constant(planes, half);
+    u64 accept = settled;
+    u64 alive = ~settled;
+    if (alive == 0ull) {
+        return accept;
+    }
+    // First step: c = 1 for an odd d, c = 2 for an even d.
+    alive = bernoulli_lanes((d & 1) ? q1 : q2, alive, draw0, draw1);
+    for (int j = 1; alive != 0ull && half + j <= d; ++j) {
+        const u64 upto = le_constant(planes, half + j);
+        accept |= upto & ~settled & alive;
+        alive &= ~upto;
+        settled = upto;
+        if (alive != 0ull) {
+            alive = bernoulli_lanes(q2, alive, draw0, draw1);
+        }
+    }
+    return accept;
+}
+#endif
+
+#ifndef QUIP_MSA_WEIGHTED
 // Satisfied-bond count of spin `var` across the 64 lanes of word `w`, into
 // MSA_PLANES bit planes, and the bond count d (field included). The field
 // rides in the first pass's 21st input; later passes leave it zero.
@@ -751,28 +815,9 @@ __device__ __forceinline__ bool anneal_model(
 
         float beta = __ldg(&mdl.beta_schedule[beta_idx]);
 #ifndef QUIP_MSA_WEIGHTED
-        // Acceptance cuts for this rung: cut[m] = exp(-2 beta m) scaled to
-        // the u64 range, non-increasing in m.
-        if (tid <= MSA_MAX_FIELD) {
-            double p = exp(-2.0 * (double)beta * (double)tid);
-            cut[tid] = (p >= 1.0) ? ~0ull : (u64)(p * 18446744073709551616.0);
-        }
-        __syncthreads();
-
-        // Threshold row for this rung: each entry is the largest m with
-        // u < cut[m], the geometric draw the paper shares across lanes.
-        for (int i = tid; i < MSA_ROW; i += blockDim.x) {
-            u64 u = lane_draw(draw0, draw1);
-            int m = 0;
-            if (u < cut[1]) {
-                m = 1;
-                while (m < MSA_MAX_FIELD && u < cut[m + 1]) {
-                    ++m;
-                }
-            }
-            row[i] = (unsigned char)m;
-        }
-        __syncthreads();
+        // Acceptance of one and two steps of cost at this rung.
+        const u64 q1 = accept_cut(beta, 1);
+        const u64 q2 = accept_cut(beta, 2);
 #endif
 #ifdef QUIP_MSA_LANE_I32
         const long long rung_beta = __ldg(&mdl.beta_fixed[beta_idx]);
@@ -799,10 +844,8 @@ __device__ __forceinline__ bool anneal_model(
 
         for (int sweep = 0; sweep < mdl.sweeps_per_beta; ++sweep) {
 #ifndef QUIP_MSA_PACKED
-            // Random cyclic shift of the row per sweep, uniform across the block.
             const u64 sweep_hash = splitmix64(
                 mdl.slot_seed ^ ((u64)beta_idx << 20) ^ (u64)sweep);
-            int off = (int)(sweep_hash & MSA_ROW_MASK);
             // The last sweep of the anneal leaves no node out, so every node
             // is settled at the coldest rung.
             const bool last_sweep =
@@ -977,11 +1020,7 @@ __device__ __forceinline__ bool anneal_model(
                     u64 bi = st.at(var, w);
                     u64 planes[MSA_PLANES];
                     int d = count_satisfied(mdl, st, bi, w, pstart, pend, h, planes);
-                    // Metropolis: accept where L <= (d + M) / 2.
-                    int m = row[(var + off) & MSA_ROW_MASK];
-                    int limit = (d + m) >> 1;
-                    u64 accept = (limit >= d) ? ~0ull : le_constant(planes, limit);
-                    st.at(var, w) = bi ^ accept;
+                    st.at(var, w) = bi ^ metropolis_lanes(planes, d, q1, q2, draw0, draw1);
 #endif
                 }
 #endif
@@ -1025,8 +1064,8 @@ __device__ __forceinline__ bool anneal_model(
 // atomicCAS. No inter-block sync needed.
 //
 // Dynamic shared memory layout (bytes): k_shared * words u64 of spin state,
-// then MSA_MAX_FIELD + 1 u64 acceptance cuts, then MSA_ROW bytes of
-// threshold draws. The host computes the total (capacity::msa_shared_bytes
+// then MSA_MAX_FIELD + 1 u64 and MSA_ROW bytes of scratch for the packed
+// path's threshold table. The host computes the total (capacity::msa_shared_bytes
 // at k_shared) and passes it as the launch's shared_mem_bytes. spill_state
 // holds (N - k_shared) * words u64 per nonce, nonce-major.
 

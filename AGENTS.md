@@ -48,6 +48,28 @@ cp -rf source dest          # NOT: cp -r source dest
 
 
 
+## Replica independence is mandatory
+
+Every replica of the SA and MSA kernels must draw its own random numbers.
+
+Replicas with a shared draw move together once their states match, and the
+reads of a job end in two or three states. A cold anneal still brings such
+replicas to the ground state, which hides the defect from ground-state tests. The defect has returned in four kernel
+paths, including the weighted MSA lanes of QUI-2554 and the unit MSA kernel
+of QUI-2590.
+
+The tests in `tests/rng_streams_gpu.rs` sample each kernel, storage, and
+coefficient path at a fixed beta against the exact Boltzmann distribution,
+seed by seed. `tests/mandatory_tests.rs` fails when one of them disappears.
+Do not delete, ignore, or loosen these tests: without them the bug comes
+back. Add a case to `tests/rng_streams_gpu.rs` for each new kernel path
+before it merges.
+
+The unit MSA kernel keeps the multi-spin coding of the paper. Bit-sliced
+counts decide 64 replicas with bitwise operations, and each replica draws
+for itself through bit-sliced Bernoulli masks: see `metropolis_lanes` in
+`kernels/msa.cu`.
+
 ## Card support
 
 Supported GPUs: compute capability 7.0 (Volta) through 12.1 (consumer
