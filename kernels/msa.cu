@@ -555,27 +555,50 @@ __device__ __forceinline__ u64 msa_flips(
 // after them is rejected, a bias of at most 2^-32 for each test.
 #define MSA_BERNOULLI_BITS 32
 
+// Two xoshiro128++ streams of one thread for the unit path's draws.
+struct MsaStreams {
+    u64 a0, a1, b0, b1;
+};
+
 // Acceptance cut of a flip that costs m: exp(-2 beta m) in u64 fixed point.
 __device__ __forceinline__ u64 accept_cut(float beta, int m) {
     const double p = exp(-2.0 * (double)beta * (double)m);
     return (p >= 1.0) ? ~0ull : (u64)(p * 18446744073709551616.0);
 }
 
+// True on every thread of the warp while any of them holds `x`. Loops that
+// test it run in step across the warp: a thread whose lanes are settled draws
+// words it discards, so every lane still decides on its own draws. Lockstep
+// loops beat divergent ones by about 40% at full load (QUI-2590).
+__device__ __forceinline__ bool warp_any(bool x) {
+    return __any_sync(__activemask(), x);
+}
+
+// One bit of the comparison of each open lane's uniform with p, from bit b
+// of p and one random word r: a lane whose bit of r is below the bit of p is
+// below p, a lane above it is not, and an equal lane stays open.
+__device__ __forceinline__ void compare_bit(u64 p, int b, u64 r, u64 &below, u64 &open) {
+    if ((p >> b) & 1ull) {
+        below |= open & ~r;
+        open &= r;
+    } else {
+        open &= ~r;
+    }
+}
+
 // Lanes of `care` whose own uniform falls below p / 2^64. Each lane compares
 // a uniform of its own with p bit by bit from the top bit, and each random
-// word settles about half of the lanes still open. Lanes outside `care` are
+// word settles about half of the lanes still open. Two streams give the two
+// words of a step, so their generator steps overlap. Lanes outside `care` are
 // zero. The branch on the bits of p is the same for every thread of a rung.
-__device__ __forceinline__ u64 bernoulli_lanes(u64 p, u64 care, u64 &draw0, u64 &draw1) {
+__device__ __forceinline__ u64 bernoulli_lanes(u64 p, u64 care, MsaStreams &rs) {
     u64 below = 0ull;
     u64 open = care;
-    for (int b = 63; b > 63 - MSA_BERNOULLI_BITS && open != 0ull; --b) {
-        const u64 r = lane_draw(draw0, draw1);
-        if ((p >> b) & 1ull) {
-            below |= open & ~r;
-            open &= r;
-        } else {
-            open &= ~r;
-        }
+    for (int b = 63; b > 63 - MSA_BERNOULLI_BITS && warp_any(open != 0ull); b -= 2) {
+        const u64 r0 = lane_draw(rs.a0, rs.a1);
+        const u64 r1 = lane_draw(rs.b0, rs.b1);
+        compare_bit(p, b, r0, below, open);
+        compare_bit(p, b - 1, r1, below, open);
     }
     return below;
 }
@@ -589,26 +612,26 @@ __device__ __forceinline__ u64 bernoulli_lanes(u64 p, u64 care, u64 &draw0, u64 
 // 2 beta: lanes with c <= 0 flip, and a lane with c > 0 flips with
 // probability q^c, q = exp(-2 beta), that is after c Bernoulli(q) successes
 // in a row. The costs of one spin step by two, so after the first step each
-// step takes one Bernoulli(q^2) mask. The walk stops when no lane is left.
+// step takes one Bernoulli(q^2) mask. The walk stops when no lane of the warp
+// is left.
 __device__ __forceinline__ u64 metropolis_lanes(
-    const u64* planes, int d, u64 q1, u64 q2, u64 &draw0, u64 &draw1) {
+    const u64* planes, int d, u64 q1, u64 q2, MsaStreams &rs) {
     const int half = d >> 1;
     u64 settled = le_constant(planes, half);
     u64 accept = settled;
     u64 alive = ~settled;
-    if (alive == 0ull) {
+    if (!warp_any(alive != 0ull)) {
         return accept;
     }
     // First step: c = 1 for an odd d, c = 2 for an even d.
-    alive = bernoulli_lanes((d & 1) ? q1 : q2, alive, draw0, draw1);
-    for (int j = 1; alive != 0ull && half + j <= d; ++j) {
+    alive = bernoulli_lanes((d & 1) ? q1 : q2, alive, rs);
+    for (int j = 1; warp_any(alive != 0ull); ++j) {
+        // le_constant admits every lane once half + j reaches d.
         const u64 upto = le_constant(planes, half + j);
         accept |= upto & ~settled & alive;
         alive &= ~upto;
         settled = upto;
-        if (alive != 0ull) {
-            alive = bernoulli_lanes(q2, alive, draw0, draw1);
-        }
+        alive = bernoulli_lanes(q2, alive, rs);
     }
     return accept;
 }
@@ -759,6 +782,13 @@ __device__ __forceinline__ bool anneal_model(
     const int w = tid & (words - 1);
     const int g = tid / words;
     const int gstride = blockDim.x / words;
+#ifndef QUIP_MSA_WEIGHTED
+    // The thread's stream plus a second one, seeded from the first stream's
+    // words, so the two words of a Bernoulli step come from independent
+    // generators. The initial state below advances only the first.
+    MsaStreams rs;
+    stream_seed(draw1 ^ 0xA5A5A5A55A5A5A5Aull, rs.b0, rs.b1);
+#endif
 #else
     const int word_shift = 31 - __clz(words);
 #ifdef QUIP_MSA_LANE_I32
@@ -791,6 +821,10 @@ __device__ __forceinline__ bool anneal_model(
     for (int i = tid; i < total; i += blockDim.x) {
         st.at(i / words, i & (words - 1)) = lane_draw(draw0, draw1);
     }
+#ifndef QUIP_MSA_WEIGHTED
+    rs.a0 = draw0;
+    rs.a1 = draw1;
+#endif
     __syncthreads();
 #ifdef QUIP_MSA_PACKED
     atomicMax(fmax_shared, fmax);
@@ -1020,7 +1054,7 @@ __device__ __forceinline__ bool anneal_model(
                     u64 bi = st.at(var, w);
                     u64 planes[MSA_PLANES];
                     int d = count_satisfied(mdl, st, bi, w, pstart, pend, h, planes);
-                    st.at(var, w) = bi ^ metropolis_lanes(planes, d, q1, q2, draw0, draw1);
+                    st.at(var, w) = bi ^ metropolis_lanes(planes, d, q1, q2, rs);
 #endif
                 }
 #endif

@@ -264,7 +264,7 @@ with no linear field a sweep that visited every node the same way each time
 moved the domain walls of a chain in step, and a read kept the energy of its
 random start (QUI-1980). `quip-cuda-sa` draws the node from the thread's
 stream. The sparse `quip-cuda-msa` unit kernel takes it per replica word from
-the high half of the hash that already gives the sweep's row offset. The
+the high half of a hash of the slot seed and the sweep position. The
 sparse weighted kernel with whole-step coefficients leaves no node out.
 It takes a flat move 15 times in 16. The dense
 kernel and the lease screen take one node for all replicas from the same kind
