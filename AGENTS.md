@@ -66,7 +66,7 @@ spins stay on chip. It does not set the node ceiling.
 The device probe selects 64 reads on Turing and 128 reads with larger shared-memory budgets.
 Node and coupler limits come from device memory divided among instances,
 one per SM. With 15 GiB free, 48 SMs and 128 reads, the A4000
-advertises 3,987,504 uncoupled nodes or 44,486,028 dense couplers at 9,433 complete nodes.
+advertises 3,987,491 uncoupled nodes or 44,486,028 dense couplers at 9,433 complete nodes.
 These independent Binary limits use the default 64-beta schedule. Each model
 must pass the memory check with its own precision and schedule length.
 The miner refuses a session whose buffers exceed device memory. At

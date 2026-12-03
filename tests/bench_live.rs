@@ -255,7 +255,7 @@ fn msa_bench_record_reads_match_returned_samples() {
             "bench",
             "run",
             "--reads",
-            &(num_reads + 1).to_string(),
+            &(quip_solver_cuda::capacity::MSA_JOB_MAX_READS + 1).to_string(),
             "--out",
         ])
         .arg(out.path())

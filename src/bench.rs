@@ -42,8 +42,7 @@
 //! ```
 
 use crate::capacity::{
-    default_nodes, max_model, msa_device_reads, msa_max_nodes, Connectivity, DeviceLimits,
-    Precision,
+    default_nodes, max_model, msa_max_nodes, Connectivity, DeviceLimits, Precision,
 };
 use crate::corpus;
 use crate::cuda_device::{CudaDevice, MsaLane};
@@ -672,18 +671,10 @@ pub fn run_bench(
 }
 
 /// Refuse a `--reads` the kernel would silently clamp. `bench_many` caps reads
-/// per nonce at the opened device's limit, and a clamped run would
-/// report the requested count against the clamped timing.
-fn check_reads(
-    kernel: KernelKind,
-    reads: u64,
-    limits: &crate::capacity::DeviceLimits,
-) -> Result<(), BenchError> {
-    let max_reads = if kernel == KernelKind::Msa {
-        u64::try_from(msa_device_reads(limits)).unwrap_or(u64::MAX)
-    } else {
-        u64::from(crate::streaming::max_reads(kernel))
-    };
+/// per nonce at the kernel's limit, and a clamped run would report the
+/// requested count against the clamped timing.
+fn check_reads(kernel: KernelKind, reads: u64) -> Result<(), BenchError> {
+    let max_reads = u64::from(crate::streaming::max_reads(kernel));
     if (1..=max_reads).contains(&reads) {
         return Ok(());
     }
@@ -762,7 +753,7 @@ fn run_run(
             max_nodes.unwrap_or_else(|| default_nodes(kernel)),
         )
         .map_err(|e| BenchError::Device(e.to_string()))?;
-        check_reads(kernel, args.reads, &device.limits)?;
+        check_reads(kernel, args.reads)?;
         if max_nodes.is_none() {
             device.max_nodes = default_bench_nodes(kernel, &device.limits, args.reads);
         }
@@ -1450,32 +1441,20 @@ mod tests {
 
     #[test]
     fn check_reads_refuses_counts_the_kernel_would_clamp() {
-        let limits = crate::capacity::DeviceLimits {
-            shared_bytes_per_block: 49_152,
-            shared_bytes_per_block_optin: 101_376,
-            free_bytes: 15 << 30,
-            sm_count: 48,
-            threads_per_sm: 1536,
-        };
         for (kernel, cap) in [
             (KernelKind::Sa, 256),
-            (KernelKind::Msa, 128),
+            (KernelKind::Msa, 1024),
             (KernelKind::Gibbs, 256),
         ] {
-            assert!(check_reads(kernel, 1, &limits).is_ok(), "{kernel:?} 1");
-            assert!(check_reads(kernel, cap, &limits).is_ok(), "{kernel:?} cap");
-            assert!(check_reads(kernel, 0, &limits).is_err(), "{kernel:?} 0");
-            assert!(
-                check_reads(kernel, cap + 1, &limits).is_err(),
-                "{kernel:?} cap+1"
-            );
+            assert!(check_reads(kernel, 1).is_ok(), "{kernel:?} 1");
+            assert!(check_reads(kernel, cap).is_ok(), "{kernel:?} cap");
+            assert!(check_reads(kernel, 0).is_err(), "{kernel:?} 0");
+            assert!(check_reads(kernel, cap + 1).is_err(), "{kernel:?} cap+1");
         }
-        let err = check_reads(KernelKind::Msa, 256, &limits)
-            .unwrap_err()
-            .to_string();
+        let err = check_reads(KernelKind::Msa, 2048).unwrap_err().to_string();
         assert_eq!(
             err,
-            "bench args: --reads 256 is outside 1..=128 for the msa kernel"
+            "bench args: --reads 2048 is outside 1..=1024 for the msa kernel"
         );
     }
     #[test]
@@ -1510,20 +1489,5 @@ mod tests {
         let full = default_bench_nodes(KernelKind::Gibbs, &limits, 256);
         let quarter = default_bench_nodes(KernelKind::Gibbs, &limits, 64);
         assert!(quarter > full, "gibbs: {quarter} <= {full}");
-    }
-    #[test]
-    fn check_reads_uses_turing_device_limit() {
-        let limits = crate::capacity::DeviceLimits {
-            shared_bytes_per_block: 49_152,
-            shared_bytes_per_block_optin: 65_536,
-            free_bytes: 15 << 30,
-            sm_count: 48,
-            threads_per_sm: 1024,
-        };
-        assert_eq!(crate::capacity::msa_device_reads(&limits), 64);
-        assert!(check_reads(KernelKind::Msa, 64, &limits).is_ok());
-        for reads in [65, 128] {
-            assert!(check_reads(KernelKind::Msa, reads, &limits).is_err());
-        }
     }
 }

@@ -70,7 +70,7 @@ impl MinerService for Coordinator {
                 Some(miner_msg::Msg::Hello(_))
             ));
             send(coord_msg::Msg::Welcome(Welcome {
-                protocol_version: 2,
+                protocol_version: quip_solver_core::quip_protocol::session::PROTOCOL_VERSION,
             }))
             .await
             .unwrap();
@@ -80,6 +80,7 @@ impl MinerService for Coordinator {
                 heartbeat_s: 15,
                 reconnect_window_s: 0,
                 backend_toml: String::new(),
+                ..Default::default()
             }))
             .await
             .unwrap();

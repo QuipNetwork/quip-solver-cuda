@@ -172,7 +172,17 @@ const KERNEL_VARIANTS: &[(&str, &str, usize, &[&str])] = &[
 /// GitLab sets `CI` in every job. The `Makefile` passes it into the CI image,
 /// so `make test-archs` and `make test-gpu` count as well. Nothing else does,
 /// which is the intent: the toolkit these tests need only exists there.
+///
+/// The GPU `test` job of the pipeline sets `QUIP_SKIP_ARCH_COVERAGE`, because
+/// the `arch-coverage` job runs these tests on a host with no GPU.
 fn skip_outside_ci(test: &str) -> bool {
+    if std::env::var_os("QUIP_SKIP_ARCH_COVERAGE").is_some() {
+        drop(writeln!(
+            std::io::stderr(),
+            "SKIP {test}: the arch-coverage job runs it."
+        ));
+        return true;
+    }
     if std::env::var_os("CI").is_some() {
         return false;
     }

@@ -437,11 +437,9 @@ impl Sampler for CudaSampler {
     }
 
     fn max_reads(&self) -> u32 {
-        if self.kernel == KernelKind::Msa {
-            u32::try_from(capacity::msa_device_reads(&self.device.limits)).unwrap_or(128)
-        } else {
-            streaming::max_reads(self.kernel)
-        }
+        // For msa this is the most any job gets. A job whose session does
+        // not fit the device at its read count is refused.
+        streaming::max_reads(self.kernel)
     }
 
     fn apply_config(&self, backend_toml: &str) {
