@@ -6,7 +6,7 @@ use quip_solver_cuda::headless::require_visible;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
