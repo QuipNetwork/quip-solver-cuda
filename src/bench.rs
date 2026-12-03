@@ -157,9 +157,12 @@ pub struct RunArgs {
     /// graph is the same; neighbours are no longer adjacent in memory.
     #[arg(long, conflicts_with = "source")]
     pub shuffle: bool,
-    /// Models annealed at once, one per nonce, at most the device's stream width.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
-    pub nonces: u64,
+    /// Models annealed at once, one per nonce, at most the device's stream
+    /// width. The default is the stream width: a full device, the load a
+    /// miner runs. One model measures latency, and it ranks kernel variants
+    /// differently from a full device.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub nonces: Option<u64>,
     /// msa only: hold at most this many spins in shared memory.
     #[arg(long)]
     pub msa_shared_spins: Option<usize>,
@@ -759,7 +762,9 @@ fn run_run(
         }
         device.msa_shared_spins_cap = args.msa_shared_spins;
         let width = stream_width(&device, kernel);
-        let nonces = usize::try_from(args.nonces).unwrap_or(usize::MAX);
+        let nonces = args
+            .nonces
+            .map_or(width, |n| usize::try_from(n).unwrap_or(usize::MAX));
         if nonces > width {
             return Err(BenchError::Args(format!(
                 "--nonces {nonces} exceeds the device's stream width of {width}"

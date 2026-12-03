@@ -115,15 +115,47 @@ __device__ __forceinline__ unsigned int sit_out_node(unsigned int draw, int n) {
     return n < 2 ? SA_NO_SIT_OUT : __umulhi(draw, (unsigned int)n);
 }
 
-// Simple xorshift32 RNG
-__device__ unsigned int xorshift32(unsigned int &state) {
-    unsigned int x = state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    state = x;
-    return x;
+// splitmix64 finaliser: seeds each thread's stream from the slot seed and
+// the thread index.
+__device__ __forceinline__ unsigned long long sa_splitmix64(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
 }
+
+// MANDATORY: every read draws from its own stream. Reads that share draws
+// make the same moves once their states match (tests/rng_streams_gpu.rs).
+//
+// xoshiro128++ (Blackman and Vigna, 2019): four 32-bit words of state per
+// thread, period 2^128 - 1. Same generator as the MSA kernels.
+struct SaRng {
+    unsigned int a, b, c, d;
+
+    // splitmix64 is a bijection that maps zero to a value that is not zero,
+    // so the four words are never all zero.
+    __device__ __forceinline__ void seed(unsigned long long x) {
+        const unsigned long long s0 = sa_splitmix64(x);
+        const unsigned long long s1 = sa_splitmix64(s0);
+        a = (unsigned int)s0;
+        b = (unsigned int)(s0 >> 32);
+        c = (unsigned int)s1;
+        d = (unsigned int)(s1 >> 32);
+    }
+
+    __device__ __forceinline__ unsigned int next() {
+        const unsigned int sum = a + d;
+        const unsigned int r = ((sum << 7) | (sum >> 25)) + a;
+        const unsigned int t = b << 9;
+        c ^= a;
+        d ^= b;
+        b ^= c;
+        a ^= d;
+        c ^= t;
+        d = (d << 11) | (d >> 21);
+        return r;
+    }
+};
 
 // Bit-packing helpers for output
 __device__ void set_spin_packed(
@@ -345,14 +377,13 @@ __global__ void cuda_sa_self_feeding(
                     (long long)global_tid * max_N];
 #endif
 
-            // Init RNG (unique per thread + slot)
-            unsigned int rng_state =
-                (slot_seed ^ ((tid + 1) * 12345u));
-            if (rng_state == 0) rng_state = 0xdeadbeef;
+            // One stream per thread and slot.
+            SaRng rng;
+            rng.seed(((unsigned long long)slot_seed << 32) | (unsigned int)tid);
 
             // Random initial state
             for (int var = 0; var < N; var++) {
-                unsigned int r = xorshift32(rng_state);
+                unsigned int r = rng.next();
 #ifdef QUIP_SA_GLOBAL_STATE
                 unpacked_state[(long long)var * total_threads + global_tid] =
 #else
@@ -453,7 +484,7 @@ __global__ void cuda_sa_self_feeding(
                     // The last sweep of the anneal leaves none out, so every
                     // node is settled at the coldest rung; the draw is made
                     // either way.
-                    const unsigned int sit_out_draw = xorshift32(rng_state);
+                    const unsigned int sit_out_draw = rng.next();
                     const bool last_sweep =
                         beta_idx == num_betas - 1 && sweep == sweeps_per_beta - 1;
                     const unsigned int skip =
@@ -477,7 +508,7 @@ __global__ void cuda_sa_self_feeding(
                         if (de <= 0) {
                             flip_spin = true;
                         } else {
-                            const unsigned int r = xorshift32(rng_state);
+                            const unsigned int r = rng.next();
                             flip_spin =
                                 (long long)de * rung_beta
                                 < __ldg(&neglog_table[r & NEGLOG_MASK]);
@@ -487,7 +518,7 @@ __global__ void cuda_sa_self_feeding(
                         // 23 bits keep k + 0.5f exact and the uniform below 1.
                         bool flip_spin = de <= 0;
                         if (!flip_spin) {
-                            const unsigned int draw = xorshift32(rng_state);
+                            const unsigned int draw = rng.next();
                             const float u = ((float)(draw >> 9) + 0.5f) * 1.1920929e-7f;
                             flip_spin = u < __expf(-beta * de);
                         }
@@ -505,9 +536,7 @@ __global__ void cuda_sa_self_feeding(
                                     -__int2float_rn(de)
                                     * beta);
                             const float rand_uniform =
-                                __uint2float_rn(
-                                    xorshift32(
-                                        rng_state))
+                                __uint2float_rn(rng.next())
                                 * RNG_SCALE;
                             flip_spin =
                                 (accept_prob

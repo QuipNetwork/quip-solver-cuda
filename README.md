@@ -62,6 +62,8 @@ SA tiers are local, global, and dense. Gibbs and MSA use shared, spill, and dens
 Without measured slowdown data, the probe reports unknown slowdown for SA and Gibbs.
 Use `quip-cuda-msa bench run --complete N --precision int8 --out DIR` to benchmark a complete graph.
 The precision options are `binary`, `int8`, `int32`, and `float`.
+By default, `bench run` anneals as many models at once as a miner does: one for each instance the device holds.
+Use `--nonces 1` to measure the time of one model alone.
 
 ## Binaries
 

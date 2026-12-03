@@ -241,7 +241,7 @@ mod cli_tests {
         };
         assert_eq!(args.degree, 40);
         assert!(args.shuffle);
-        assert_eq!(args.nonces, 48);
+        assert_eq!(args.nonces, Some(48));
         assert_eq!(args.msa_shared_spins, Some(0));
     }
 

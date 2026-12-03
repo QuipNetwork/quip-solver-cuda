@@ -50,13 +50,14 @@ cp -rf source dest          # NOT: cp -r source dest
 
 ## Replica independence is mandatory
 
-Every replica of the SA and MSA kernels must draw its own random numbers.
+Every replica of the SA and MSA kernels and of the lease probe screen must
+draw its own random numbers.
 
 Replicas with a shared draw move together once their states match, and the
 reads of a job end in two or three states. A cold anneal still brings such
 replicas to the ground state, which hides the defect from ground-state tests. The defect has returned in four kernel
-paths, including the weighted MSA lanes of QUI-2554 and the unit MSA kernel
-of QUI-2590.
+paths, including the weighted MSA lanes of QUI-2554, and the unit MSA kernel
+and the screen of QUI-2590.
 
 The tests in `tests/rng_streams_gpu.rs` sample each kernel, storage, and
 coefficient path at a fixed beta against the exact Boltzmann distribution,
