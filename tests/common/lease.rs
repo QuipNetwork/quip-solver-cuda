@@ -103,6 +103,21 @@ pub(crate) struct Session {
 impl Session {
     /// Spawn `binary`, finish the handshake, and wait for the first credits.
     pub(crate) async fn start(binary: &str, queue_depth: u32, backend_toml: &str) -> Self {
+        Self::start_with(queue_depth, backend_toml, |socket| {
+            let mut command = Command::new(binary);
+            command.args(["--quip-coordinator", socket]);
+            command.args(["--miner-id", "cuda-0", "--device", "0"]);
+            command
+        })
+        .await
+    }
+
+    /// Start a test miner command against the same coordinator protocol.
+    pub(crate) async fn start_with(
+        queue_depth: u32,
+        backend_toml: &str,
+        command: impl FnOnce(&str) -> Command,
+    ) -> Self {
         let directory = tempfile::tempdir().expect("socket directory");
         let path = directory.path().join("coord.sock");
         let listener = UnixListener::bind(&path).expect("bind test coordinator");
@@ -116,9 +131,7 @@ impl Session {
         });
         let stderr = directory.path().join("miner.log");
         let mut log_file = std::fs::File::create(&stderr).expect("miner log");
-        let mut child = Command::new(binary)
-            .args(["--quip-coordinator", &format!("unix://{}", path.display())])
-            .args(["--miner-id", "cuda-0", "--device", "0"])
+        let mut child = command(&format!("unix://{}", path.display()))
             .stderr(Stdio::piped())
             .env(
                 "RUST_LOG",
@@ -156,7 +169,7 @@ impl Session {
             .await;
         session
             .send(coord_msg::Msg::Welcome(Welcome {
-                protocol_version: quip_solver_core::quip_protocol::session::PROTOCOL_VERSION,
+                protocol_version: 2,
             }))
             .await;
         session
@@ -166,7 +179,6 @@ impl Session {
                 heartbeat_s: 15,
                 reconnect_window_s: 60,
                 backend_toml: backend_toml.to_owned(),
-                ..Default::default()
             }))
             .await;
         session
@@ -224,6 +236,7 @@ impl Session {
     }
 
     /// Receive real session traffic for a fixed benchmark window.
+    #[cfg(feature = "long-tests")]
     pub(crate) async fn collect_until(&mut self, deadline: Instant) {
         loop {
             match tokio::time::timeout_at(deadline, self.inbound.message()).await {
@@ -259,11 +272,13 @@ impl Session {
         let started = Instant::now();
         self.send(coord_msg::Msg::Shutdown(Shutdown { grace_ms }))
             .await;
-        // End the command stream so core's final inbound drain can finish.
-        // Leaving it open consumes the grace window before NVML teardown.
-        drop(self.outbound.take());
         let limit = Duration::from_millis(u64::from(grace_ms)) + Duration::from_secs(10);
+        // Work around quip-solver-core 0.0.8's run_session transport-close race:
+        // closing the response first lets core return before the request's
+        // END_STREAM is flushed. Keep core in its final inbound drain until we
+        // receive miner EOF and all final frames, then let that drain finish.
         self.until("shutdown", limit, |log| log.closed).await;
+        drop(self.outbound.take());
         let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
             .await
             .expect("miner exits after shutdown")
@@ -306,7 +321,10 @@ impl Session {
             miner_msg::Msg::Reject(reject) => self.log.rejects.push(reject),
             miner_msg::Msg::Status(status) => self.log.jobs_done = Some(status.jobs_done),
             miner_msg::Msg::Fatal(fatal) => self.log.fatal = Some(fatal),
-            miner_msg::Msg::Capabilities(_) | miner_msg::Msg::CalibrateDone(_) => {}
+            miner_msg::Msg::Capabilities(_) => {}
+            miner_msg::Msg::CalibrateDone(done) => {
+                panic!("unexpected CalibrateDone without a Calibrate: {done:?}")
+            }
         }
     }
 }
@@ -351,7 +369,8 @@ pub(crate) fn lease(
             base_salt: vec![0x44; 32],
             salt_start,
             salt_count,
-            ..Default::default()
+            family: None,
+            topology_order_digest: Vec::new(),
         }),
     }
 }

@@ -11,8 +11,9 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use quip_protocol::scoring::energy_milli;
-use quip_protocol::wire::{decode_spins_packed, encode_spins_packed};
+use quip_protocol::wire::{decode_spins, encode_spins};
 use quip_solver_conformance::GOLDEN_VECTORS;
+use quip_solver_cuda::capacity::default_nodes;
 use quip_solver_cuda::cuda_device::CudaDevice;
 use quip_solver_cuda::sampler::sample_ising;
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams};
@@ -34,7 +35,7 @@ fn device(kind: KernelKind) -> &'static CudaDevice {
         KernelKind::Gibbs => &GIBBS,
     };
     cell.get_or_init(|| {
-        CudaDevice::open_with_nodes(0, kind, 0).unwrap_or_else(|e| {
+        CudaDevice::open_with_nodes(0, kind, default_nodes(kind)).unwrap_or_else(|e| {
             panic!("CUDA device 0 required for golden_parity tests: {e}");
         })
     })
@@ -84,8 +85,8 @@ fn host_energy_matches_golden_vectors() {
         );
 
         // Wire round-trip must preserve scoring.
-        let bytes = encode_spins_packed(&spins);
-        let decoded = decode_spins_packed(&bytes, spins.len()).unwrap();
+        let bytes = encode_spins(&spins);
+        let decoded = decode_spins(&bytes).unwrap();
         assert_eq!(energy_milli(&decoded, &h, &j, &edges), expected);
     }
 }
@@ -131,8 +132,8 @@ fn live_sample_energies_match_energy_milli() {
                 r.energy_milli, expected
             );
             assert!(r.spins.iter().all(|&s| s == 1 || s == -1));
-            let bytes = encode_spins_packed(&r.spins);
-            assert_eq!(decode_spins_packed(&bytes, r.spins.len()).unwrap(), r.spins);
+            let bytes = encode_spins(&r.spins);
+            assert_eq!(decode_spins(&bytes).unwrap(), r.spins);
         }
     }
 }

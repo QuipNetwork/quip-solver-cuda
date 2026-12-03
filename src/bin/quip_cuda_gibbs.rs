@@ -4,22 +4,25 @@
 //! `--miner-id` to `cuda-N` (matching `[cuda.N]` config sections).
 
 use clap::{Parser, Subcommand};
-use quip_solver_core::{run, CommonArgs, OpenError};
+use quip_solver_core::{run, BackendIdentity, CommonArgs};
 use quip_solver_cuda::bench::{run_bench, BenchAction};
-use quip_solver_cuda::capacity::advertised_nodes;
-use quip_solver_cuda::capacity::GIBBS_DEFAULT_NODES;
-use quip_solver_cuda::cuda_device::{device_label_mismatch, CudaDevice};
+use quip_solver_cuda::capacity::{advertised_couplers, advertised_nodes, DeviceLimits};
+use quip_solver_cuda::cuda_device::device_label_mismatch;
+use quip_solver_cuda::headless::{open_unless_capabilities, run_unopened, HEADLESS_LIMITS};
 use quip_solver_cuda::nvml_gov::UtilGovernor;
+use quip_solver_cuda::probe::open_and_print;
 use quip_solver_cuda::{cuda_gibbs_identity, CudaSampler, KernelKind};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
     common: CommonArgs,
+    #[command(flatten)]
+    stall: quip_solver_cuda::streaming::StallConfig,
     /// CUDA device index (one process per GPU). Default 0 → miner id `cuda-0`.
     #[arg(long, default_value_t = 0)]
     device: usize,
@@ -32,13 +35,15 @@ struct Cli {
     /// exceeds --utilization. Load from this miner is excluded.
     #[arg(long, default_value_t = false)]
     yielding: bool,
-    /// Largest node count to compile the kernel for. The miner opens its
-    /// device before the coordinator sends a topology, so this cannot come
-    /// from the wire. Values below the default are raised to it; a value
-    /// above the algorithm limit or the device's shared-memory budget is an
-    /// error at open, never a silent clamp.
-    #[arg(long, default_value_t = GIBBS_DEFAULT_NODES)]
-    max_nodes: usize,
+    /// Optional lower cap on the node limit derived from device memory.
+    #[arg(long)]
+    max_nodes: Option<usize>,
+    /// Print the device capacity grid and exit without starting a session.
+    #[arg(long)]
+    probe_capacity: bool,
+    /// Emit the capacity grid as a single JSON object.
+    #[arg(long, requires = "probe_capacity")]
+    json: bool,
 }
 
 /// Top-level subcommands. Absent → the ordinary coordinator-driven miner
@@ -98,19 +103,39 @@ fn main() -> ExitCode {
             cli.device
         );
     }
-    run(
-        cuda_gibbs_identity(advertised_nodes(KernelKind::Gibbs, cli.max_nodes)),
-        &cli.common,
-        || {
-            let device = CudaDevice::open_with_nodes(cli.device, KernelKind::Gibbs, cli.max_nodes)
-                .map_err(|e| OpenError(format!("device {}: {e}", cli.device)))?;
-            // The governor binds by PCI bus id, not by ordinal: NVML's index
-            // space is PCI-ordered and does not track the CUDA ordinal this
-            // process opened. Taking it from the opened device means both
-            // APIs name the same physical GPU by construction.
-            let gov = UtilGovernor::start(&device.pci_bus_id, cli.utilization, cli.yielding);
-            Ok(CudaSampler::new(device, gov, KernelKind::Gibbs))
-        },
+    let cap = cli.max_nodes.unwrap_or(usize::MAX);
+    if cli.probe_capacity {
+        return open_and_print(cli.device, KernelKind::Gibbs, cap, cli.json);
+    }
+    let mut device = match open_unless_capabilities(&cli.common, cli.device, KernelKind::Gibbs, cap)
+    {
+        Ok(device) => device,
+        Err(reason) => {
+            return run_unopened::<CudaSampler>(
+                identity_at(&HEADLESS_LIMITS, cap),
+                &cli.common,
+                reason,
+            )
+        }
+    };
+    let identity = identity_at(&device.limits, cap);
+    device.max_nodes = identity.max_nodes as usize;
+    run(identity, &cli.common, || {
+        // The governor binds by PCI bus id, not by ordinal: NVML's index
+        // space is PCI-ordered and does not track the CUDA ordinal this
+        // process opened. Taking it from the opened device means both
+        // APIs name the same physical GPU by construction.
+        let gov = UtilGovernor::start(&device.pci_bus_id, cli.utilization, cli.yielding);
+        Ok(CudaSampler::new(device, gov, KernelKind::Gibbs, cli.stall))
+    })
+}
+
+/// Identity at `limits`: the memory-derived node limit, reduced by
+/// `--max-nodes`, and the memory-derived coupler limit.
+fn identity_at(limits: &DeviceLimits, cap: usize) -> BackendIdentity {
+    cuda_gibbs_identity(
+        advertised_nodes(KernelKind::Gibbs, cap, Some(limits)),
+        advertised_couplers(KernelKind::Gibbs, limits),
     )
 }
 
@@ -120,20 +145,66 @@ mod cli_tests {
     use clap::Parser;
 
     #[test]
-    fn parses_max_nodes() {
-        let cli = Cli::parse_from(["quip-cuda-gibbs", "--max-nodes", "5640"]);
-        assert_eq!(cli.max_nodes, 5640);
+    fn parses_stall_flags() {
+        let defaults = Cli::parse_from(["quip-cuda-gibbs"]);
+        assert!((defaults.stall.stall_secs_per_sweep - 0.0004).abs() < f64::EPSILON);
+        assert_eq!(defaults.stall.stall_floor_secs, None);
+        let cli = Cli::parse_from([
+            "quip-cuda-gibbs",
+            "--stall-secs-per-sweep",
+            "0.001",
+            "--stall-floor-secs",
+            "1800",
+        ]);
+        assert!((cli.stall.stall_secs_per_sweep - 0.001).abs() < f64::EPSILON);
+        assert_eq!(cli.stall.stall_floor_secs, Some(1800));
+        assert_eq!(
+            cli.stall.floor(8_388_608),
+            std::time::Duration::from_mins(30)
+        );
+        for value in ["0", "-0.1", "NaN", "inf", "-inf"] {
+            assert!(
+                Cli::try_parse_from([
+                    "quip-cuda-gibbs",
+                    &format!("--stall-secs-per-sweep={value}"),
+                ])
+                .is_err(),
+                "accepted seconds per sweep: {value}"
+            );
+        }
+        for value in ["0", "-1", "1.5"] {
+            assert!(
+                Cli::try_parse_from(["quip-cuda-gibbs", &format!("--stall-floor-secs={value}"),])
+                    .is_err(),
+                "accepted floor seconds: {value}"
+            );
+        }
     }
 
-    /// Absent flag must land on the shipped kernel array size, so a plain
-    /// invocation compiles exactly what it always did.
     #[test]
-    fn max_nodes_defaults_to_the_algorithm_floor() {
+    fn parses_probe_capacity_flags() {
+        assert!(Cli::try_parse_from([
+            "quip-cuda-gibbs",
+            "--probe-capacity",
+            "--device",
+            "0",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["quip-cuda-gibbs", "--json"]).is_err());
+    }
+
+    #[test]
+    fn parses_max_nodes() {
+        let cli = Cli::parse_from(["quip-cuda-gibbs", "--max-nodes", "5640"]);
+        assert_eq!(cli.max_nodes, Some(5640));
+    }
+
+    /// Without an explicit cap, use the device-memory limit.
+    #[test]
+    fn max_nodes_defaults_to_device_memory() {
         let cli = Cli::parse_from(["quip-cuda-gibbs"]);
-        assert_eq!(
-            cli.max_nodes,
-            quip_solver_cuda::capacity::GIBBS_DEFAULT_NODES
-        );
+        assert_eq!(cli.max_nodes, None);
     }
 
     #[test]

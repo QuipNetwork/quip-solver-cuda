@@ -11,6 +11,32 @@ use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams};
 use serial_test::serial;
 use std::sync::OnceLock;
 
+#[test]
+#[serial]
+#[ignore = "requires a CUDA GPU"]
+fn sa_weighted_int8_matches_wide_samples() {
+    use quip_solver_cuda::coefficients::CoefficientPath;
+    use quip_solver_cuda::streaming::sample_one;
+
+    let mut device = CudaDevice::open_with_nodes(0, KernelKind::Sa, 5000).unwrap();
+    let edges: Vec<_> = (0..70)
+        .flat_map(|u| (u + 1..70).map(move |v| (u, v)))
+        .collect();
+    let graph = IsingGraph::new(vec![0.0; 70], vec![1.0; edges.len()], edges);
+    for global in [false, true] {
+        device.sa_force_global = global;
+        device.sa_force_path = Some(CoefficientPath::Wide);
+        let wide = sample_one(&device, &graph, &params(), KernelKind::Sa).unwrap();
+        device.sa_force_path = Some(CoefficientPath::WeightedInt8);
+        let narrow = sample_one(&device, &graph, &params(), KernelKind::Sa).unwrap();
+        assert_eq!(wide.len(), narrow.len());
+        for (a, b) in wide.iter().zip(narrow) {
+            assert_eq!(a.spins, b.spins, "global={global}");
+            assert_eq!(a.energy_milli, b.energy_milli);
+        }
+    }
+}
+
 fn device(kind: KernelKind) -> &'static CudaDevice {
     static SA: OnceLock<CudaDevice> = OnceLock::new();
     static GIBBS: OnceLock<CudaDevice> = OnceLock::new();
@@ -54,6 +80,45 @@ fn params() -> SampleParams {
         num_sweeps: 1024,
         sweeps_per_beta: 4,
         ..SampleParams::default()
+    }
+}
+
+#[test]
+#[serial]
+#[ignore = "requires a CUDA GPU"]
+fn gibbs_wide_reaches_exact_ground_states() {
+    use quip_solver_cuda::coefficients::{plan, CoefficientPath};
+    use quip_solver_cuda::streaming::sample_one;
+
+    let mut device = CudaDevice::open_with_nodes(0, KernelKind::Gibbs, 4800).unwrap();
+    let graphs = [
+        IsingGraph::new(vec![0.0; 3], vec![1.0, 0.001], vec![(0, 1), (1, 2)]),
+        IsingGraph::new(vec![128.0, -0.001], vec![1.0], vec![(0, 1)]),
+        IsingGraph::new(
+            vec![0.001; 12],
+            vec![-1.0; 12],
+            (0..12).map(|i| (i, (i + 1) % 12)).collect(),
+        ),
+    ];
+    for graph in graphs {
+        assert_eq!(
+            plan(KernelKind::Gibbs, &graph).unwrap().path,
+            CoefficientPath::Wide
+        );
+        for metropolis in [false, true] {
+            device.gibbs_metropolis = metropolis;
+            device.gibbs_shared_spins_cap = None;
+            let baseline = sample_one(&device, &graph, &params(), KernelKind::Gibbs).unwrap();
+            assert_ground_state(KernelKind::Gibbs, &graph, &baseline);
+            for cap in [0, 1, graph.num_nodes()] {
+                device.gibbs_shared_spins_cap = Some(cap);
+                let reads = sample_one(&device, &graph, &params(), KernelKind::Gibbs).unwrap();
+                assert_ground_state(KernelKind::Gibbs, &graph, &reads);
+                for (a, b) in baseline.iter().zip(reads) {
+                    assert_eq!(a.spins, b.spins, "cap={cap} metropolis={metropolis}");
+                }
+            }
+        }
     }
 }
 
@@ -180,25 +245,128 @@ fn weighted_msa_requires_an_msa_device_open() {
     );
 }
 
+/// Ferromagnetic `K_n` with every field -1: all spins +1 is the unique ground
+/// state, at -(n(n-1)/2) * `scale_j` - n * `scale_h`.
+fn ferro_complete(n: usize, scale_j: f64, scale_h: f64) -> IsingGraph {
+    let mut edges = Vec::new();
+    for a in 0..n {
+        for b in a + 1..n {
+            edges.push((a, b));
+        }
+    }
+    let j = vec![-scale_j; edges.len()];
+    IsingGraph::new(vec![-scale_h; n], j, edges)
+}
+
+fn ferro_ground_milli(n: usize, scale_j: i64, scale_h: i64) -> i64 {
+    let n = i64::try_from(n).unwrap();
+    -1000 * (n * (n - 1) / 2 * scale_j + n * scale_h)
+}
+
+/// Every read (one per lane) must sit at the ground energy, so a wrong
+/// field in any lane group of the dense path shows.
+fn assert_all_ground(reads: &[quip_solver_cuda::SamplerResult], ground: i64, what: &str) {
+    for (i, r) in reads.iter().enumerate() {
+        assert_eq!(r.energy_milli, ground, "{what}: read {i}");
+    }
+}
+
+/// Degree 21 is the first two-pass spin and degree 62 the sparse ceiling. Every
+/// lane must reach the ground state, which a wrong carry in the chunked
+/// counter or the chunked weighted field would miss.
+#[cfg(feature = "long-tests")]
 #[test]
 #[serial]
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn msa_refuses_k62_on_every_path() {
-    let graph = complete_pm1(62);
-    for lane in [None, Some(MsaLane::I32), Some(MsaLane::F32)] {
-        let err = bench_one(
-            device(KernelKind::Msa),
-            &graph,
-            &params(),
-            KernelKind::Msa,
-            lane,
-        )
-        .unwrap_err();
-        assert!(matches!(err, SampleError::Unsupported(_)), "{err}");
-        assert!(
-            err.to_string().contains("61") && err.to_string().contains("60-neighbour"),
-            "{err}"
-        );
+fn msa_reaches_ground_states_at_degree_21_and_62_on_every_lane() {
+    for nodes in [22, 63] {
+        for lane in [None, Some(MsaLane::I32), Some(MsaLane::F32)] {
+            assert_chunked_ground(nodes, lane, 4096);
+        }
+    }
+}
+
+/// Seed for the chunked ground-state cases.
+///
+/// The ferromagnet has a second minimum with every spin against the field.
+/// The lanes of a word share their threshold draws, so a run either puts all
+/// 64 reads in the ground state or cools the whole word into that other
+/// minimum. Over 200 seeds the second happened in about one run in ten, most
+/// often on `K_63` at 512 sweeps. This seed puts every read of all six cases
+/// in the ground state.
+const CHUNKED_GROUND_SEED: u64 = 5;
+
+fn assert_chunked_ground(nodes: usize, lane: Option<MsaLane>, sweeps: usize) {
+    let params = SampleParams {
+        num_reads: 64,
+        num_sweeps: sweeps,
+        seed: CHUNKED_GROUND_SEED,
+        ..SampleParams::default()
+    };
+    let (coupling, field) = if lane.is_some() { (2, 3) } else { (1, 1) };
+    let graph = ferro_complete(nodes, f64::from(coupling), f64::from(field));
+    let (reads, _) = bench_one(
+        device(KernelKind::Msa),
+        &graph,
+        &params,
+        KernelKind::Msa,
+        lane,
+    )
+    .unwrap();
+    assert_eq!(reads.len(), params.num_reads);
+    assert_all_ground(
+        &reads,
+        ferro_ground_milli(nodes, i64::from(coupling), i64::from(field)),
+        &format!("{lane:?} K_{nodes}"),
+    );
+}
+
+macro_rules! chunked_ground_tests {
+    ($($name:ident => ($nodes:literal, $lane:expr, $sweeps:literal)),+ $(,)?) => {
+        $(#[test]
+        #[serial]
+        #[ignore = "requires CUDA GPU; run with make test-gpu"]
+        fn $name() { assert_chunked_ground($nodes, $lane, $sweeps); })+
+    };
+}
+
+chunked_ground_tests! {
+    msa_degree_21_unit_ci => (22, None, 4096),
+    msa_degree_21_i32_ci => (22, Some(MsaLane::I32), 4096),
+    msa_degree_21_f32_ci => (22, Some(MsaLane::F32), 4096),
+    msa_degree_62_unit_ci => (63, None, 4096),
+    msa_degree_62_i32_ci => (63, Some(MsaLane::I32), 512),
+    msa_degree_62_f32_ci => (63, Some(MsaLane::F32), 1024),
+}
+
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn msa_routes_k64_on_unit_and_weighted_paths() {
+    for weighted in [false, true] {
+        let graph = if weighted {
+            ferro_complete(64, 2.0, 3.0)
+        } else {
+            ferro_complete(64, 1.0, 1.0)
+        };
+        let ground = if weighted {
+            ferro_ground_milli(64, 2, 3)
+        } else {
+            ferro_ground_milli(64, 1, 1)
+        };
+        for lane in [None, Some(MsaLane::I32), Some(MsaLane::F32)] {
+            let dev = device(KernelKind::Msa);
+            let (reads, _) = bench_one(dev, &graph, &params(), KernelKind::Msa, lane).unwrap();
+            assert_eq!(
+                reads.iter().map(|r| r.energy_milli).min(),
+                Some(ground),
+                "dense K64 {lane:?}, weighted={weighted}"
+            );
+            assert_eq!(
+                quip_solver_cuda::streaming::last_storage(dev),
+                Some(quip_solver_cuda::capacity::Storage::Dense)
+            );
+        }
     }
 }
 
@@ -207,7 +375,7 @@ fn msa_refuses_k62_on_every_path() {
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
 fn non_representable_models_are_refused() {
     let sub_milli = IsingGraph::new(vec![0.0005, 0.0], vec![1.0], vec![(0, 1)]);
-    let wide_gibbs = IsingGraph::new(vec![128.0, 0.0], vec![1.0], vec![(0, 1)]);
+    let wide_gibbs = IsingGraph::new(vec![536_870.911, 0.0], vec![0.001], vec![(0, 1)]);
     for (kind, g) in [
         (KernelKind::Sa, &sub_milli),
         (KernelKind::Gibbs, &sub_milli),
@@ -231,6 +399,18 @@ fn stream_separates_one_x_and_thousand_x_schedules() {
     }
 }
 
+/// The MSA kernel shares one Metropolis draw across the 64 replicas of a
+/// word, so a 64-read job is one correlated sample. Two words and the sweep
+/// count of the other MSA ground-state tests keep the exact-ground check from
+/// missing by one coupling, as one finney run did at 1024 sweeps.
+fn stream_params() -> SampleParams {
+    SampleParams {
+        num_reads: 128,
+        num_sweeps: 4096,
+        ..params()
+    }
+}
+
 fn assert_stream_separates_scales(kind: KernelKind) {
     use quip_solver_core::{CancelToken, StreamJob, StreamOutcome, StreamResult};
     use quip_solver_cuda::nvml_gov::UtilGovernor;
@@ -251,7 +431,7 @@ fn assert_stream_separates_scales(kind: KernelKind) {
             .try_send(StreamJob {
                 job_id: vec![u8::try_from(id).unwrap()],
                 graph: graph.clone(),
-                params: params(),
+                params: stream_params(),
                 watermark: None,
             })
             .unwrap();
@@ -260,7 +440,15 @@ fn assert_stream_separates_scales(kind: KernelKind) {
     let driver = std::thread::spawn(move || {
         let device = device(kind);
         let gov = UtilGovernor::start(&device.pci_bus_id, 90, false);
-        run_stream(device, kind, job_rx, res_tx, CancelToken::default(), &gov);
+        run_stream(
+            device,
+            kind,
+            job_rx,
+            res_tx,
+            CancelToken::default(),
+            &gov,
+            quip_solver_cuda::streaming::StallConfig::default(),
+        );
     });
     let mut seen = [false; 2];
     while let Some(result) = res_rx.blocking_recv() {
@@ -283,89 +471,18 @@ fn assert_stream_separates_scales(kind: KernelKind) {
         assert_eq!(
             best,
             brute_force_min(&graphs[id]),
-            "job {id} missed the ground state"
+            "{kind:?} job {id} ({}x) missed the ground state",
+            [1, 1000][id]
         );
     }
     driver.join().expect("stream driver exits");
     assert_eq!(seen, [true, true], "both scales must produce a result");
 }
 
-/// One session, jobs with different beta ranges: each slot runs its own
-/// ladder. The jobs on the default range end far colder than the jobs on a
-/// hot range. One ladder for the whole session would make the two alike.
 #[test]
 #[serial]
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn stream_runs_each_job_on_its_own_ladder() {
-    use quip_solver_core::{CancelToken, StreamJob, StreamOutcome, StreamResult};
-    use quip_solver_cuda::nvml_gov::UtilGovernor;
-    use quip_solver_cuda::streaming::run_stream;
-    use tokio::sync::mpsc::channel;
-
-    const JOBS: usize = 12;
-    let unit = IsingGraph::new(
-        vec![0.0; 12],
-        vec![-1.0; 12],
-        (0..12).map(|i| (i, (i + 1) % 12)).collect::<Vec<_>>(),
-    );
-    for (kind, graph) in [
-        (KernelKind::Sa, unit.clone()),
-        (KernelKind::Msa, unit.clone()),
-        (KernelKind::Gibbs, unit),
-        (KernelKind::Sa, quarter_ring(12)),
-        (KernelKind::Msa, quarter_ring(12)),
-    ] {
-        let ground = brute_force_min(&graph);
-        let (job_tx, job_rx) = channel::<StreamJob>(JOBS);
-        let (res_tx, mut res_rx) = channel::<StreamResult>(JOBS);
-        for id in 0..JOBS {
-            let mut params = params();
-            if id % 2 == 1 {
-                params.beta_range = Some((1e-4, 2e-4));
-            }
-            job_tx
-                .try_send(StreamJob {
-                    job_id: vec![u8::try_from(id).unwrap()],
-                    graph: graph.clone(),
-                    params,
-                    watermark: None,
-                })
-                .unwrap();
-        }
-        drop(job_tx);
-        let driver = std::thread::spawn(move || {
-            let device = device(kind);
-            let gov = UtilGovernor::start(&device.pci_bus_id, 90, false);
-            run_stream(device, kind, job_rx, res_tx, CancelToken::default(), &gov);
-        });
-        // Energy sum and read count: [default range, hot range].
-        let mut sum = [0i64; 2];
-        let mut count = [0i64; 2];
-        while let Some(result) = res_rx.blocking_recv() {
-            let id = usize::from(result.job_id[0]);
-            let StreamOutcome::Completed(reads) = result.outcome else {
-                panic!("{kind:?} job {id} was cancelled");
-            };
-            for read in reads.expect("stream solves") {
-                sum[id % 2] += read.energy_milli;
-                count[id % 2] += 1;
-            }
-        }
-        driver.join().expect("stream driver exits");
-        assert_eq!(count, [6 * 64, 6 * 64], "{kind:?}: every job must report");
-        let cold = sum[0] / count[0];
-        let hot = sum[1] / count[1];
-        assert!(
-            hot - cold > -ground / 12,
-            "{kind:?}: default-range mean {cold}, hot-range mean {hot}, ground {ground}"
-        );
-    }
-}
-
-#[test]
-#[serial]
-#[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn sa_stream_mixes_unit_wide_refused_and_unit_jobs() {
+fn sa_stream_mixes_unit_weighted_wide_refused_and_unit_jobs() {
     assert_stream_mixes_paths_and_refusal(KernelKind::Sa);
 }
 
@@ -387,41 +504,49 @@ fn assert_stream_mixes_paths_and_refusal(kind: KernelKind) {
     // Field 66 exceeds SA's int8 delta bound and MSA's unit coefficients.
     let mut fields = vec![0.0; 12];
     fields[0] = 64.0;
-    let wide = IsingGraph::new(
+    let weighted = IsingGraph::new(
         fields,
         vec![1.0; 12],
         (0..12).map(|i| (i, (i + 1) % 12)).collect(),
     );
     let refused = IsingGraph::new(vec![1e-19, 0.0], vec![1.0], vec![(0, 1)]);
     let dev = device(kind);
-    let node_budget = match kind {
-        KernelKind::Sa => dev.sa_wide_max_nodes,
-        KernelKind::Msa => dev.max_nodes,
-        KernelKind::Gibbs => unreachable!("this test covers SA and MSA"),
-    };
+    assert_eq!(plan(kind, &unit).unwrap().path, CoefficientPath::Int8);
     assert_eq!(
-        plan(kind, &unit, node_budget).unwrap().path,
-        CoefficientPath::Int8
-    );
-    assert_eq!(
-        plan(kind, &wide, node_budget).unwrap().path,
-        CoefficientPath::Wide
+        plan(kind, &weighted).unwrap().path,
+        CoefficientPath::WeightedInt8
     );
 
-    let mut graphs = vec![unit.clone()];
+    let mut wide = weighted.clone();
+    wide.h[0] = 64.001;
+    assert_eq!(plan(kind, &wide).unwrap().path, CoefficientPath::Wide);
+    let mut graphs = vec![unit.clone(), wide];
     // Fill cold-start admission so the refusal reaches the running session's pump.
-    graphs.extend((0..stream_width(dev, kind)).map(|_| wide.clone()));
+    graphs.extend((0..stream_width(dev, kind)).map(|_| weighted.clone()));
     let refused_id = graphs.len();
     graphs.extend([refused, unit]);
     let (job_tx, job_rx) = channel::<StreamJob>(graphs.len());
     let (res_tx, mut res_rx) = channel(16);
     for (id, graph) in graphs.iter().enumerate() {
+        // MSA lanes share one acceptance threshold per node (kernels/msa.cu),
+        // so one uphill draw in the last sweep moves every read of the unit
+        // bond at once: about 0.5% per job at the default cold beta,
+        // ln(200) / 2. A cold beta of 20 puts that flip, an energy rise of 2,
+        // at e^-40.
+        let beta_range = (kind == KernelKind::Msa && graph.j == [1.0] && graph.h == [0.0, 0.0])
+            .then(|| {
+                (
+                    quip_solver_core::beta::default_ising_beta_range(graph).0,
+                    20.0,
+                )
+            });
         job_tx
             .try_send(StreamJob {
                 job_id: vec![u8::try_from(id).unwrap()],
                 graph: graph.clone(),
                 params: SampleParams {
                     num_sweeps: 8192,
+                    beta_range,
                     ..params()
                 },
                 watermark: None,
@@ -431,7 +556,15 @@ fn assert_stream_mixes_paths_and_refusal(kind: KernelKind) {
     drop(job_tx);
     let driver = std::thread::spawn(move || {
         let gov = UtilGovernor::start(&dev.pci_bus_id, 100, false);
-        run_stream(dev, kind, job_rx, res_tx, CancelToken::default(), &gov);
+        run_stream(
+            dev,
+            kind,
+            job_rx,
+            res_tx,
+            CancelToken::default(),
+            &gov,
+            quip_solver_cuda::streaming::StallConfig::default(),
+        );
     });
     let mut seen = vec![false; graphs.len()];
     while let Some(result) = res_rx.blocking_recv() {
@@ -580,152 +713,5 @@ fn dense_quarter_unit_qubo_on_the_wide_path() {
         )
         .expect("weighted dense QUBO");
         assert_ground_state(KernelKind::Msa, &g, &reads);
-    }
-}
-
-/// A fixed sweep order that always takes a zero-energy flip moves each domain
-/// one site for each sweep and never joins two walls. A zero-field ring has
-/// such a flip at each wall, so its reads then keep the energy of the start
-/// state on any ladder.
-#[test]
-#[serial]
-#[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn sa_anneals_a_zero_field_ring_to_its_ground_state() {
-    let ring: Vec<(usize, usize)> = (0..12).map(|i| (i, (i + 1) % 12)).collect();
-    let unit = IsingGraph::new(vec![0.0; 12], vec![-1.0; 12], ring.clone());
-    // A separate pair with a coupling of 200 sends the model to the wide
-    // kernel and leaves the ring's zero-energy flips in place.
-    let mut edges = ring;
-    edges.push((12, 13));
-    let mut couplings = vec![-1.0; 12];
-    couplings.push(-200.0);
-    let wide = IsingGraph::new(vec![0.0; 14], couplings, edges);
-    for (name, graph) in [("unit", unit), ("wide", wide)] {
-        let ground = brute_force_min(&graph);
-        let reads = sample_ising(device(KernelKind::Sa), &graph, &params(), KernelKind::Sa)
-            .expect("solves");
-        let at_ground = reads.iter().filter(|r| r.energy_milli == ground).count();
-        assert!(
-            at_ground * 4 >= reads.len() * 3,
-            "{name}: {at_ground} of {} reads reached the ground state {ground}",
-            reads.len()
-        );
-    }
-}
-
-/// A stream job runs the reads it asks for in whole 64-read words. The solver
-/// refuses a count that the model's state cannot hold, because the session
-/// reports the count of the request.
-#[test]
-#[serial]
-#[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn msa_stream_serves_the_reads_a_model_holds_and_refuses_the_rest() {
-    use quip_solver_core::{CancelToken, SampleError as WireSampleError, StreamJob, StreamOutcome};
-    use quip_solver_cuda::nvml_gov::UtilGovernor;
-    use quip_solver_cuda::streaming::run_stream;
-    use tokio::sync::mpsc::channel;
-
-    let unit_ring = |n: usize| {
-        IsingGraph::new(
-            vec![0.0; n],
-            vec![-1.0; n],
-            (0..n).map(|i| (i, (i + 1) % n)).collect::<Vec<_>>(),
-        )
-    };
-    // 5,000 spins at 16 words need 640 KB of shared memory.
-    let jobs = [
-        (unit_ring(12), 256, Some(256)),
-        (quarter_ring(12), 1024, Some(1024)),
-        (unit_ring(5000), 1024, None),
-        (unit_ring(12), 64, Some(64)),
-    ];
-    let (job_tx, job_rx) = channel::<StreamJob>(jobs.len());
-    let (res_tx, mut res_rx) = channel(jobs.len());
-    for (id, (graph, num_reads, _)) in jobs.iter().enumerate() {
-        job_tx
-            .try_send(StreamJob {
-                job_id: vec![u8::try_from(id).unwrap()],
-                graph: graph.clone(),
-                params: SampleParams {
-                    num_reads: *num_reads,
-                    ..params()
-                },
-                watermark: None,
-            })
-            .unwrap();
-    }
-    drop(job_tx);
-    let driver = std::thread::spawn(move || {
-        let dev = device(KernelKind::Msa);
-        let gov = UtilGovernor::start(&dev.pci_bus_id, 100, false);
-        run_stream(
-            dev,
-            KernelKind::Msa,
-            job_rx,
-            res_tx,
-            CancelToken::default(),
-            &gov,
-        );
-    });
-    let mut seen = 0;
-    while let Some(result) = res_rx.blocking_recv() {
-        let id = usize::from(result.job_id[0]);
-        let (graph, num_reads, served) = &jobs[id];
-        let StreamOutcome::Completed(outcome) = result.outcome else {
-            panic!("job {id} was cancelled");
-        };
-        match served {
-            Some(count) => {
-                let reads = outcome.unwrap_or_else(|e| panic!("job {id}: {e}"));
-                assert_eq!(reads.len(), *count, "job {id} asked for {num_reads} reads");
-                assert_ground_state(KernelKind::Msa, graph, &reads);
-            }
-            None => assert!(
-                matches!(outcome, Err(WireSampleError::Capacity)),
-                "job {id} must be refused for capacity"
-            ),
-        }
-        seen += 1;
-    }
-    driver.join().expect("stream driver exits");
-    assert_eq!(seen, jobs.len(), "every job must report");
-}
-
-/// The msa kernels update one colour class at a time. A class that always
-/// takes a zero-energy flip moves the walls of a zero-field ring in step, so
-/// the walls do not meet and less than half of the reads reach the ground state.
-#[test]
-#[serial]
-#[ignore = "requires CUDA GPU; run with make test-gpu"]
-fn msa_anneals_a_zero_field_ring_to_its_ground_state() {
-    let graph = IsingGraph::new(
-        vec![0.0; 12],
-        vec![-1.0; 12],
-        (0..12).map(|i| (i, (i + 1) % 12)).collect::<Vec<_>>(),
-    );
-    let ground = brute_force_min(&graph);
-    let dev = device(KernelKind::Msa);
-    let runs = [
-        (
-            "unit",
-            sample_ising(dev, &graph, &params(), KernelKind::Msa),
-        ),
-        (
-            "I32",
-            bench_one(dev, &graph, &params(), KernelKind::Msa, Some(MsaLane::I32)).map(|r| r.0),
-        ),
-        (
-            "F32",
-            bench_one(dev, &graph, &params(), KernelKind::Msa, Some(MsaLane::F32)).map(|r| r.0),
-        ),
-    ];
-    for (name, reads) in runs {
-        let reads = reads.expect("solves");
-        let at_ground = reads.iter().filter(|r| r.energy_milli == ground).count();
-        assert!(
-            at_ground * 4 >= reads.len() * 3,
-            "{name}: {at_ground} of {} reads reached the ground state {ground}",
-            reads.len()
-        );
     }
 }

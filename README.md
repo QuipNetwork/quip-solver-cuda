@@ -1,9 +1,7 @@
 # `quip-solver-cuda`
 
-CUDA Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
-mining protocol: simulated annealing (`quip-cuda-sa`), multi-spin coded
-simulated annealing (`quip-cuda-msa`) and heat-bath Gibbs (`quip-cuda-gibbs`),
-shipped as separate binaries. **amd64 only.**
+CUDA Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3 mining protocol.
+Each solver has its own binary. See the list below. **amd64 only.**
 
 Each process binds one CUDA device (`--device N`) and drives it directly.
 The coordinator takes N from the `[cuda.N]` config section and passes it as
@@ -24,12 +22,46 @@ lower architecture and loads through the driver's forward-compatible PTX JIT.
 `src/cuda_device.rs` is the contract and `tests/arch_coverage.rs` enforces it
 (`make test-archs`). The host scores energies with the canonical
 `quip_protocol::scoring::energy_milli` so results match consensus.
-`quip-cuda-msa` sizes its spin state against the opt-in shared memory per
-block. A device with at least 96 KB holds two replica words per spin at the
-default node capacity, which is 128 reads. Turing (sm_75, 64 KB) holds one
-word, which is 64 reads. The miner declares that count for adapted jobs when it
-starts. A job that states its own read count gets that count where the state of
-its model fits.
+`quip-cuda-msa` keeps as many spins as fit in the opt-in shared memory per
+block and spills the rest to a per-nonce buffer in device memory. Node and
+coupler limits come from device memory divided among instances,
+one per SM. With 15 GiB free, 48 SMs and 128 reads, the A4000 advertises
+3,987,504 uncoupled nodes. It also fits 44,486,028 dense couplers at 9,433 complete nodes.
+These independent Binary limits use the default 64-beta schedule. A model near both limits can
+exceed memory. The miner checks each model before allocation, including its
+precision and schedule length. Shared memory sets how many spins stay on chip.
+The miner refuses a session whose buffers exceed device memory. At 200,000 nodes
+and 4,000,000 edges with 48 models, the A4000 measured about 2 GiB for unit
+models and 5.2 GiB for weighted i32 models (see the
+[A4000 spill measurements](docs/perf/2026-10-msa-dram-spill-a4000.md)).
+
+SA and Gibbs also derive their limits from device memory split among instances.
+SA uses one SM per instance. Gibbs uses four SMs per instance.
+A device with 48 SMs runs 48 SA instances or 12 Gibbs instances.
+
+SA uses local state for sparse models through 5,000 nodes. Larger sparse models use global state.
+Gibbs keeps its static shared array for sparse models through 4,800 nodes.
+Other Gibbs models keep a shared spin prefix. The rest of the spins use device memory.
+
+Both kernels choose the sparse or dense route that needs less memory.
+Their node limits describe Binary models with no edges. Their coupler limits describe complete Binary models.
+These limits use the default read count and 64 beta entries.
+Each model must fit with its own edges, precision, and beta count.
+Use `--max-nodes` to set a lower node limit.
+
+Run `quip-cuda-sa --probe-capacity`, `quip-cuda-gibbs --probe-capacity`, or `quip-cuda-msa --probe-capacity` to show the device capacity grid.
+Add `--device N` to select a GPU or `--json` for machine-readable output.
+The JSON includes the kernel name.
+
+The grid uses the read cap and 64 beta entries.
+It shows Binary, Int8, Int32, and Float32 limits for degree 20, degree 60, and complete models.
+Precision applies to both fields and couplers. Int32 also counts its integer acceptance tables where required.
+
+Each cell shows variables, couplers, bytes per instance, and the storage tier.
+SA tiers are local, global, and dense. Gibbs and MSA use shared, spill, and dense tiers.
+Without measured slowdown data, the probe reports unknown slowdown for SA and Gibbs.
+Use `quip-cuda-msa bench run --complete N --precision int8 --out DIR` to benchmark a complete graph.
+The precision options are `binary`, `int8`, `int32`, and `float`.
 
 ## Binaries
 
@@ -37,7 +69,9 @@ its model fits.
 |--------|-----------|
 | `quip-cuda-sa` | simulated annealing (Metropolis) |
 | `quip-cuda-msa` | multi-spin coded simulated annealing, 64 reads per word |
+| `quip-cuda-msa-descent` | the `quip-cuda-msa` kernel, then host greedy and loop descent |
 | `quip-cuda-gibbs` | heat-bath Gibbs |
+| `quip-cuda-otsuka` | Otsuka cluster annealing for `quip/twisted-ice-dimer` jobs, CUDA SA otherwise |
 
 Each [release](https://gitlab.com/quip.network/quip-solver-cuda/-/releases)
 provides prebuilt `amd64` binaries.
@@ -46,33 +80,32 @@ provides prebuilt `amd64` binaries.
 
 All three binaries list `exact-coefficients` in `--capabilities`.
 They refuse any model that they cannot represent exactly, with a capacity error.
-The model scale is the greatest common divisor, or `GCD`, of its nonzero coefficients in milli units.
+
+The model scale is the greatest common divisor (`GCD`) of its nonzero coefficients.
+The scale uses milli units.
+
 At each spin, add `|h|` and all `|J|` on its edges.
 The local field bound is the largest of these sums.
 
 - **SA:** solves every whole-milli model up to a local field of 536,870,911 milli.
   SA uses the int8 kernel when `max_i(|h_i| + sum_j |J_ij|) / GCD_step <= 63`.
   This bound keeps the flip delta within int8 because `2 * field <= 127`.
-  Other models use the fixed-point wide kernel.
-  A complete graph with unit couplings and zero fields has field 63 at 64 nodes and uses int8.
+  Larger deltas use i32 arithmetic, with i8 coefficients when the scaled values fit.
+  Wider coefficients use the fixed-point wide kernel.
+  A complete graph with unit couplings and zero fields has field 63 at 64 nodes. It uses int8.
   At 65 nodes, its field is 64 and it uses wide.
   Its accept decision uses integers only, so the same seed gives the same decision on every GPU.
   The SA identity advertises 536,870,910 milli because `quip-solver-core` 0.0.3 `--solve` does not round coefficients (QUI-1813).
   The wide kernel cannot accept a move whose Metropolis probability is below about 7.6e-6.
-  Both SA kernels take a flip that leaves the energy unchanged 15 times in 16.
-  The sweep visits the spins in one order, so a kernel that always took such a flip moved each domain wall one site for each sweep and never joined two walls.
-- **Gibbs:** accepts models whose absolute coefficients are at most 127 times the model's GCD step.
-  Gibbs refuses models that need a wide path.
-- **MSA:** accepts models of degree at most 60.
-  A salt lease stops at degree 20, as the lease section describes.
-  Unit models of degree at most 20 use the unit-weight kernel.
-  All other models use the weighted kernel at the model's GCD step.
+- **Gibbs:** uses i8 storage when absolute coefficients are at most 127 times the model's GCD step.
+  Wider whole-milli coefficients use i32 storage and field arithmetic.
+  The wide path accepts local fields up to 536,870,911 milli.
+- **MSA:** uses sparse storage through degree 62 and dense storage for higher degrees.
+  Models with `h` in {-1, 0, 1} and `J` in {-1, 1} use the unit-weight kernel.
+  Other models use the weighted kernel at the model's GCD step.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
-  The weighted kernel has an F32 lane and an I32 lane. The solver selects the lane from the color classes of the topology and the read count.
-  It selects F32 when the largest color class times the count of 64-read words is at most 4, and I32 for each larger model.
-  The integer accept decision of I32 is the same on every GPU model. The decision of F32 is not required to be.
+  The default weighted lane is I32. F32 is also available.
   See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md).
-  See also the [dense-model measurements](docs/benchmarks/2026-11-msa-weighted-dense.md).
 
 The unit mining paths pass the timing and energy checks against `main` at `8826ca3` on the RTX A4000.
 See the [base and branch comparison](docs/benchmarks/2026-10-exact-coefficients-corpus.md) for per-binary results and evidence.
@@ -88,27 +121,6 @@ The miner loads the CUDA driver and compiles kernels at process start.
 
 [quip.network/quip-solver-core](https://gitlab.com/quip.network/quip-solver-core)
 publishes the solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) to crates.io.
-This crate builds on release 0.0.18-rc2 and speaks protocol version 3.
-It refuses a coordinator that answers with version 2, so update the coordinator first.
-
-### Beta ladder
-
-A version 3 coordinator can send a beta range and a schedule kind. The solver takes each value from the first source that has it:
-
-1. The job, for one model.
-2. `Configure`, for the session.
-3. The range that the solver derives from the coefficients of the model, and a geometric schedule.
-
-Each job runs its own ladder. Two jobs share a launch when these three are equal:
-
-- The edge list.
-- The sweeps, the sweeps for each beta, and the reads.
-- The coefficient step.
-
-Models with different weights derive different ranges, and one launch serves them.
-A job with a linear schedule and a job with a geometric schedule also share a launch.
-
-`--solve` reports the ladder that the kernel ran in `sampler.beta_ladder`.
 
 ## Running
 
@@ -137,6 +149,12 @@ quip-cuda-sa --capabilities   # capabilities JSON
 quip-cuda-sa --check          # probe the backend is runnable
 ```
 
+`--capabilities` does not open the device. It reports limits for a small
+reference device (64 MiB free, one SM). A session reports the limits of the
+device it opens. If the device does not open, `--check`, `--solve`, and a
+session exit 69. This includes a host with no visible GPU, and a host with the
+driver but no NVRTC.
+
 ## Multi-spin kernel (`quip-cuda-msa`)
 
 `kernels/msa.cu` is a CUDA port of the multi-spin coded simulated annealing
@@ -145,38 +163,28 @@ in `quip-solver-cpu`'s `quip-cpu-msa` (Isakov, Zintchenko, Rønnow, Troyer,
 192, 2015). 64 replicas share one 64-bit word per spin. A job of 128 reads is
 two words. The Metropolis test is an integer comparison against a per-rung
 threshold table. Spins update one color class at a time, with the same greedy
-coloring the Gibbs kernel uses. A flip that leaves the energy unchanged passes
-15 times in 16, as in SA. One block anneals one problem in shared
-memory. The full MSA kernel computes no energies. The host rescores every sample with
+coloring the Gibbs kernel uses. One block anneals one problem in shared
+memory with a global spill buffer. The full MSA kernel computes no energies. The host rescores every sample with
 `energy_milli`, so results are consensus-scored like the other kernels.
 
 The unit kernel uses couplings and fields by sign. Consensus problems have
 `J` in {-1, 1} and `h` in {-1, 0, 1}, which it represents exactly.
 Other supported whole-milli models use the weighted kernel at their own scale.
 The miner refuses any model that exceeds the coefficient or local field bounds.
-The unit kernel takes spins of at most 20 neighbors, and a denser unit model
-runs on the weighted kernel. A spin with more than 60 neighbors cannot run on
-either MSA kernel. The miner rejects such a job as `TooLarge`.
+The CUDA MSA solver uses dense storage for spins with more than 62 neighbors.
 
-Node capacity comes from the device. The spin state uses `dynamic shared memory`,
-so the ceiling is the opt-in shared memory per block less 8720 bytes, divided
-by 8 times the replica words. At two words that is 5791 spins on a 99 KB part
-and 5599 on Volta. `--max-nodes` greater than the ceiling is an error at open, never a
-silent clamp.
-
-Replica words fall back from two to one when the device cannot hold the
-resolved capacity at two. The read count halves with them, because each 64-bit
-word carries 64 replicas. Turing is the case this serves. A 4577-spin topology
-needs 73232 bytes at two words and 36616 at one, under a 64 KB ceiling. The
-miner then pins the reads of an adapted job at the resolved count.
-
-A job that states its own read count sizes its replica words by its model. It
-runs the smallest power of two of 64-lane words that holds its reads, up to 16
-words (1,024 reads). A model of at most 723 spins holds 16 words on a 99 KB
-part. The miner refuses a job whose model does not hold the words it asks for,
-with a capacity error. It does not run the job at fewer reads, because a result
-reports the requested count. The identity still pins the reads of adapted jobs
-and leases at the count for the node capacity, so mining does not change.
+The first K spins live in shared memory. To get K, subtract 8720 bytes from the opt-in shared memory per block.
+Divide by 8 times the number of replica words. At 128 reads, two words use 16 bytes per spin.
+A 99 KB part holds 5791 spins.
+Turing uses 64 reads and holds 7102 spins in shared memory.
+Spins past K live in a per-nonce global buffer,
+which reaches L2 and then DRAM as the graph grows. Placement does not change
+the samples: a spilled run returns the same reads as an all-shared run of the
+same seed. Without `--max-nodes`, the miner uses its device-derived node limit.
+The flag sets a lower cap. A value that exceeds the device limit fails at open.
+The error names the largest capacity that fits.
+See the [A4000 spill measurements](docs/perf/2026-10-msa-dram-spill-a4000.md)
+for the throughput at each size.
 
 Two host-side changes came with it and apply to `quip-cuda-sa` too:
 
@@ -187,6 +195,55 @@ Two host-side changes came with it and apply to `quip-cuda-sa` too:
   threads (default 4). With one thread the sampler capped a fast kernel at
   about 20 jobs per second and left the GPU idle between batches.
 
+## Host descent (`quip-cuda-msa-descent`)
+
+`quip-cuda-msa-descent` runs the `quip-cuda-msa` kernel and then the
+`msa-nat-loop/1` descent on the host for each job:
+
+1. Natural-move greedy descent on every read. The moves are single flips,
+   coupled pairs, the 3-spin and 4-spin subsets of each tile, and the rigid
+   groups of strong bonds.
+2. Loop descent on the read with the lowest raw energy: up to 10 rounds of
+   a worm descent on the gauged K4 tiles, then greedy descent. The worm seed
+   comes from the job seed.
+3. The loop state replaces the greedy state of that read only when its
+   energy is lower.
+
+The binary rescores every returned state exactly on the job graph. When the
+descent cannot run or a check fails, the job logs a warning and returns the
+raw kernel reads. A `quip/charged-ice@1` job, with any valid parameters,
+takes its tiles from the instance metadata, checked against the job graph.
+A plain job recovers its tiles from the couplings. Each tile is a K4 clique
+whose six couplings have the same size and the gauged antiferromagnetic sign
+pattern, with at most two tiles per spin. Recovery skips a model with a
+degree over 32, or one that needs more than 64 coupling lookups per edge.
+Such a model gets greedy descent without tiles.
+
+The descent runs on jobs with at most 262,144 nodes and 4,194,304 edges. A
+job of 200,000 nodes at degree 20 fits. A larger job logs the skip and returns
+its raw reads. The binary lists only `ISING_SAMPLE` and rejects coordinator
+leases with `UNSUPPORTED_KIND`. The binary logs `kernel_s`,
+`descent_s`, and the raw, greedy, loop, and final best energies of each job.
+
+`tests/msa_descent.rs` checks the descent against the research code on
+regenerated charged-ice instances, with the tiles in the same order. A plain
+job lists its recovered tiles in ascending node order and seeds the worm from
+the job seed. The archived research run used another tile order and a seed
+from the nonce, and a comparison with the archived results is statistical,
+not read by read.
+
+Every sweep but the last of an anneal leaves one node out, chosen afresh each
+sweep. The kernels accept a flat move (`ΔE = 0`) without a draw, so on a model
+with no linear field a sweep that visited every node the same way each time
+moved the domain walls of a chain in step, and a read kept the energy of its
+random start (QUI-1980). `quip-cuda-sa` draws the node from the thread's
+stream. The sparse `quip-cuda-msa` kernel takes it per replica word from the
+high half of the hash that already gives the sweep's row offset. The dense
+kernel and the lease screen take one node for all replicas from the same kind
+of hash. A model of one node leaves none out. `tests/zero_field_gpu.rs` runs a
+zero-field ring and a zero-field Max-Cut lattice through `--solve` on both
+binaries.
+
 ## Lease screening (`quip-cuda-msa`)
 
 MSA accepts coordinator salt leases and screens each salt before a full solve.
@@ -194,13 +251,11 @@ By default, the probe draws couplings on the device with ChaCha8 and runs
 4 reads for 512 sweeps. An adaptive energy cutoff keeps about 1 in 16 salts.
 Probe target hits always proceed. The miner also audits about 1 in 200 rejects.
 Kept and audited salts receive a full MSA solve with exact host scoring.
-The full solve runs the beta ladder of the session. The probe keeps its own fixed geometric ladder, because its cutoff is calibrated for that ladder.
 
 The probe requires zero fields, both −1000 and +1000 milli couplings, degree
 at most 20, and a topology that fits the device's shared memory.
 Other supported models use Direct mode, which fully solves every salt.
-This includes weighted models, topologies of degree 21 to 60, and the production topology on Turing's 64 KB budget.
-A lease on a topology of degree greater than 60 fails with a capacity error.
+This includes weighted models and the production topology on Turing's 64 KB budget.
 SA and Gibbs solve jobs sent by the coordinator.
 
 Plain stream sessions do not take the lease turn. A sustained full-width plain
@@ -227,6 +282,52 @@ See the [calibration and session results](docs/perf/2026-10-cuda-lease-screen.md
 
 The probe kernel comes from rdyplayerB's
 [QuipNetwork/quip-solver-cuda#1](https://github.com/QuipNetwork/quip-solver-cuda/pull/1).
+
+## Otsuka cluster miner (`quip-cuda-otsuka`)
+
+`quip-cuda-otsuka` anneals `quip/twisted-ice-dimer` jobs with tile and pair
+cluster moves and sends every other job to CUDA SA. Between kernel launches the
+host runs a population step, as the CPU Otsuka sampler does: it resamples the
+reads by their true energies and swaps Houdayer clusters between pairs of reads
+from beta 3.
+
+| Setting (`[cuda.N]` key, or environment) | Default | Meaning |
+| --- | --- | --- |
+| `otsuka_beta` / `QUIP_OTSUKA_BETA` | `1,8` | Beta range for jobs that carry none. `stock` keeps the job's own range. |
+| `otsuka_resamples` / `QUIP_OTSUKA_RESAMPLES` | `256` | Population steps per anneal. `0` turns them off. |
+| `otsuka_houdayer` / `QUIP_OTSUKA_HOUDAYER` | `1` | Houdayer rounds per population step. |
+| `otsuka_chunk` / `QUIP_OTSUKA_CHUNK` | `16` | Sweeps per kernel launch. |
+| `otsuka_reads`, `otsuka_sweeps` / `QUIP_OTSUKA_READS`, `QUIP_OTSUKA_SWEEPS` | job budget | Pin the replicas and sweeps of every job. |
+| `QUIP_OTSUKA_TILE_MILLI`, `QUIP_OTSUKA_PAIR_MILLI` | `250` | Cluster-draw weights, the research default. `1000` is full weight. |
+| `QUIP_OTSUKA_WEAK_SCALE` | `1.5` | Scale on the weak couplings in the anneal model. Reported energies stay exact. |
+
+On the first Aglais twisted-ice graph (4,575 nodes, recipe w62-p1200) with an
+RTX 5090 Laptop GPU, the previous settings reached about −5,030 in 33 s per salt.
+The defaults in the table reach about −5,054 in 2.4 s at 160 reads by 8,192 sweeps.
+
+### Lease screening
+
+With `QUIP_OTSUKA_SCREEN="threads,warm,keep"` set, the miner works family
+leases itself. It generates every salt on `threads` CPU threads, scores each
+instance from four structural counts, and keeps the best `keep`. The GPU solves
+only the kept salts. The best few get a short solve, and the best of those gets
+one long anneal. See `src/cluster/screen_lease.rs` for the score and the other settings
+(`QUIP_OTSUKA_SCREEN_RUNGS`, `QUIP_OTSUKA_SCREEN_SCORE`,
+`QUIP_OTSUKA_SCREEN_HOLDERS`). A typical value is `20,10000,48` on a 24-thread
+host. Each miner process owns one GPU and starts its own generator threads, so
+on a host with more than one GPU, divide `threads` between the processes.
+Leave cores for the host population step. On a 32-thread host with two A4000
+cards, a probe took 6.5 s with 10 threads per process and 13.5 s with 14.
+
+On the current Aglais graph (4,560 nodes, recipe w45-p1350) and the same
+machine, 600 s bench rounds averaged a best energy of −5,074.4 without screening
+(every salt solved at 160 by 8,192, the best re-solved deeper) and −5,082.3 with
+it. Running live, the miner's share of rounds rose from 1 in about 600 to about
+6 %.
+
+On two RTX A4000 cards, screening reached a round best 12.5 units lower than
+solving every salt, and an estimated 8 to 11 % of rounds. See the
+[A4000 round measurements](docs/perf/2026-11-16-otsuka-rounds-a4000.md).
 
 ## Sharing the graphics processor
 
@@ -260,13 +361,23 @@ with, so a wait inside the session holds the device for no work. After the
 pipeline stays empty for 2 seconds, the driver ends the session and parks in a
 blocking receive. The next seed starts a new session.
 
-No slot completes. The host waits for a slot to complete while the kernel waits
-for a slot to become ready. Any divergence between the two parks both sides, and
-each side behaves as written, so nothing below them can detect it. The driver
-measures the longest gap between completions and sets the cutoff at 4 times that
-gap, with a floor of 10 minutes. Past the cutoff it rejects the jobs it holds,
-which refunds their credits at the coordinator, and starts a new session. It
-logs one line:
+No slot completes. The host waits for a slot to complete. The kernel waits for a slot to become ready.
+If these states diverge, both sides wait. Each side behaves as written. Neither can detect the stall. The driver
+sets the cutoff to the larger of the floor and 4 times the longest gap between completions.
+The default floor is the larger of 600 seconds and the job's total sweep count times 0.0004 seconds.
+The total sweep count is the number of beta entries times the sweeps per beta in the built schedule.
+Jobs in one session share these sweep settings.
+At 8,388,608 sweeps, the default floor is 3,355.4432 seconds, about 56 minutes.
+
+All three binaries accept `--stall-secs-per-sweep <SECONDS>` to change the per-sweep allowance.
+Only positive, finite values are valid.
+
+Use `--stall-floor-secs <SECONDS>` to set a fixed floor of at least 1 whole second.
+This flag replaces the scaled floor and its 600-second lower bound.
+The cutoff can still grow to 4 times the longest observed completion gap.
+The driver rejects held jobs once the cutoff passes. It then starts a new session.
+The coordinator refunds the credits for those jobs.
+The driver logs one line:
 
 ```text
 quip-solver-cuda: no slot completed in 612.4s; rebuilding the self-feeding session
@@ -323,6 +434,7 @@ temperature loses core clock, and that loss looks like a software decay.
 ```sh
 cargo test --release                       # host-only tests
 cargo test --release -- --include-ignored  # adds the CUDA-device tests
+make test-long                            # adds the manual long GPU tests
 ```
 
 The ten-minute `pipeline::whole_pipeline` benchmark skips unless `LEASE_PIPELINE_OUT`
@@ -341,6 +453,26 @@ golden vectors.
 Tests that need a live CUDA device carry `#[ignore]`, so a machine without a
 GPU reports them as ignored. Run them with `--include-ignored`
 on a CUDA host.
+
+## Continuous integration
+
+The jobs run on a toolchain image that `.gitlab/ci-toolchain.Dockerfile`
+defines. The image holds the CUDA 12.9.1 toolkit, the C build tools, and Rust
+1.97.1 with clippy and rustfmt. The jobs install nothing. `make ci-image` builds
+the same file for the local `make` targets.
+
+The jobs pull the image by digest, from `TOOLCHAIN_IMAGE` in `.gitlab-ci.yml`.
+To change the image:
+
+1. Edit the Dockerfile and push the branch. A branch push that changes the
+   Dockerfile runs the `build-toolchain-image` job. On other pipelines the job
+   is manual.
+2. Copy the `TOOLCHAIN_IMAGE=...` line that the job prints into
+   `.gitlab-ci.yml`, and commit it.
+
+Run the job by hand to pick up a new base image without a Dockerfile change.
+The build context is empty, so a `Cargo.lock` change never needs a rebuild. A
+change to `rust-toolchain.toml` needs the same version in the Dockerfile.
 
 ## License
 

@@ -16,6 +16,12 @@
 // through NVRTC as -D QUIP_MAX_NODES=<n>; the default matches the historical
 // fixed size so a plain compile is unchanged. This array is per thread, so
 // raising it multiplies the local-memory footprint by the thread count.
+#ifdef QUIP_SA_DENSE
+#ifndef QUIP_SA_GLOBAL_STATE
+#define QUIP_SA_GLOBAL_STATE
+#endif
+#endif
+
 #ifndef QUIP_MAX_NODES
 #define QUIP_MAX_NODES 5000
 #endif
@@ -60,11 +66,26 @@
 #define RNG_SCALE 2.32830643653869628906e-10f  // 1.0f / 2^32
 
 // Coefficient width. The default build is the int8 kernel every mining job
-// runs. -DQUIP_SA_WIDE builds the
+// runs, and its preprocessed source is byte-for-byte today's: each typedef
+// below names the type the line used before. -DQUIP_SA_WIDE builds the
 // exact fixed-point fallback (src/coefficients.rs, src/accept_table.rs):
 // i32 coefficients and delta, and an integer-only Metropolis test.
-#ifdef QUIP_SA_WIDE
+#ifdef QUIP_SA_COEF_I8_DELTA_I32
+#define QUIP_SA_WIDE
+#endif
+#if defined(QUIP_SA_COEF_F32) && defined(QUIP_SA_WIDE)
+#error "SA float and integer coefficient defines are mutually exclusive"
+#endif
+#ifdef QUIP_SA_COEF_F32
+typedef float coef_t;
+typedef float delta_t;
+typedef float energy_t;
+#elif defined(QUIP_SA_WIDE)
+#ifdef QUIP_SA_COEF_I8_DELTA_I32
+typedef signed char coef_t;
+#else
 typedef int coef_t;
+#endif
 typedef int delta_t;
 typedef long long energy_t;
 #define NEGLOG_MASK 65535
@@ -73,11 +94,26 @@ typedef signed char coef_t;
 typedef signed char delta_t;
 typedef int energy_t;
 #endif
-#ifdef QUIP_SA_WIDE
+#if defined(QUIP_SA_WIDE) && !defined(QUIP_SA_COEF_I8_DELTA_I32)
 static_assert(sizeof(coef_t) == 4, "wide build uses i32 coefficients");
 #endif
 
 extern "C" {
+
+// "No node": the value that makes a sweep leave no node out.
+#define SA_NO_SIT_OUT 0xFFFFFFFFu
+
+// The node in [0, n) that one sweep leaves out, from one uniform draw.
+//
+// Flat moves are always accepted and a sweep visits the nodes in index order.
+// If every sweep visited every node, each sweep would shift every domain wall
+// of a zero-field chain one site the same way and no two walls would ever
+// meet. A wall that reaches the node left out stays where it is for that
+// sweep, and the wall behind it catches up. Same rule as quip-solver-cpu's
+// sampler_core.rs (QUI-1980). A model of fewer than two nodes leaves none out.
+__device__ __forceinline__ unsigned int sit_out_node(unsigned int draw, int n) {
+    return n < 2 ? SA_NO_SIT_OUT : __umulhi(draw, (unsigned int)n);
+}
 
 // Simple xorshift32 RNG
 __device__ unsigned int xorshift32(unsigned int &state) {
@@ -87,18 +123,6 @@ __device__ unsigned int xorshift32(unsigned int &state) {
     x ^= x << 5;
     state = x;
     return x;
-}
-
-// Whether to take a flip that leaves the energy unchanged: 15 times in 16.
-// The sweep visits the spins in a fixed order, so taking each such flip moves
-// a domain wall one site for each sweep and never joins two walls. A model
-// with zero-energy flips, such as a zero-field ring, then keeps the energy of
-// its start state on any ladder. Any probability below one keeps detailed
-// balance, which constrains only the ratio of a flip to its reverse. A value
-// near one keeps the free moves that a frustrated model anneals by: one half
-// measured worse on the Advantage2 corpus.
-__device__ bool zero_delta_flip(unsigned int &state) {
-    return (xorshift32(state) >> 28) != 0;
 }
 
 // Bit-packing helpers for output
@@ -125,24 +149,52 @@ __device__ delta_t get_flip_energy_unpacked(
     const coef_t* csr_J_vals,
     int n,
     const coef_t* h
+#ifdef QUIP_SA_GLOBAL_STATE
+    , int total_threads, int global_tid
+#endif
 ) {
+#ifdef QUIP_SA_DENSE
+    const int start = var * n;
+    const int end = start + n;
+#else
     const int start = __ldg(&csr_row_ptr[var]);
     const int end = __ldg(&csr_row_ptr[var + 1]);
+#endif
 
+#ifdef QUIP_SA_COEF_F32
+    float energy = 0;
+#else
     int energy = 0;
+#endif
 
     if (h != NULL) {
+#ifdef QUIP_SA_COEF_F32
+        energy += __ldg(&h[var]);
+#else
         energy += (int)__ldg(&h[var]);
+#endif
     }
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
+#ifdef QUIP_SA_DENSE
+        const int neighbor = p - start;
+#else
         const int neighbor = __ldg(&csr_col_ind[p]);
+#endif
         const coef_t Jij = __ldg(&csr_J_vals[p]);
+#ifdef QUIP_SA_GLOBAL_STATE
+        energy += unpacked_state[(long long)neighbor * total_threads + global_tid] * Jij;
+#else
         energy += unpacked_state[neighbor] * Jij;
+#endif
     }
 
+#ifdef QUIP_SA_GLOBAL_STATE
+    return (delta_t)(-2 * unpacked_state[(long long)var * total_threads + global_tid] * energy);
+#else
     return (delta_t)(-2 * unpacked_state[var] * energy);
+#endif
 }
 
 
@@ -165,7 +217,7 @@ __global__ void cuda_sa_self_feeding(
     int* slot_energies,
 
     // Shared beta schedule
-    const float* __restrict__ beta_schedule, // [slot_idx][num_betas]
+    const float* __restrict__ beta_schedule,
     int num_betas,
     int sweeps_per_beta,
 
@@ -180,12 +232,15 @@ __global__ void cuda_sa_self_feeding(
     int max_packed_size,
     unsigned int base_seed,
 
-    // Workspace (per global thread)
+    // Workspace (per global thread, interleaved in the global instantiation)
     delta_t* delta_energy_workspace,
     int max_N
+#ifdef QUIP_SA_GLOBAL_STATE
+    , signed char* state_workspace
+#endif
 #ifdef QUIP_SA_WIDE
-    , const long long* __restrict__ beta_fixed // [slot_idx][num_betas]
-    , const int* __restrict__ delta_cut // [slot_idx][num_betas]
+    , const long long* __restrict__ beta_fixed
+    , const int* __restrict__ delta_cut
     , const long long* __restrict__ neglog_table
 #endif
 ) {
@@ -252,8 +307,12 @@ __global__ void cuda_sa_self_feeding(
             (long long)slot_idx * nnz];
         const coef_t* my_h = &slot_h_vals[
             (long long)slot_idx * N];
+#ifdef QUIP_SA_GLOBAL_STATE
+        long long sample_base = (long long)slot_idx * num_reads * max_packed_size;
+#else
         int sample_base = slot_idx * num_reads
                           * max_packed_size;
+#endif
         int energy_base = slot_idx * num_reads;
 
         unsigned int slot_seed =
@@ -268,14 +327,23 @@ __global__ void cuda_sa_self_feeding(
         if (tid < num_reads) {
             int packed_size = (N + 7) / 8;
 
-            // Thread-local state
+            // Mining-size local state or interleaved global state
+#ifdef QUIP_SA_GLOBAL_STATE
+            signed char* unpacked_state = state_workspace;
+            int total_threads = num_nonces * blockDim.x;
+#else
             signed char unpacked_state[QUIP_MAX_NODES];
+#endif
 
             // Delta energy workspace (unique per global thread)
             int global_tid = blockIdx.x * blockDim.x + tid;
+#ifdef QUIP_SA_GLOBAL_STATE
+            delta_t* delta_energy = delta_energy_workspace;
+#else
             delta_t* delta_energy =
                 &delta_energy_workspace[
                     (long long)global_tid * max_N];
+#endif
 
             // Init RNG (unique per thread + slot)
             unsigned int rng_state =
@@ -285,38 +353,71 @@ __global__ void cuda_sa_self_feeding(
             // Random initial state
             for (int var = 0; var < N; var++) {
                 unsigned int r = xorshift32(rng_state);
+#ifdef QUIP_SA_GLOBAL_STATE
+                unpacked_state[(long long)var * total_threads + global_tid] =
+#else
                 unpacked_state[var] =
+#endif
                     (r & 1) ? (signed char)-1
                             : (signed char)1;
             }
 
             // Build initial delta_energy including h
             for (int var = 0; var < N; var++) {
+#ifdef QUIP_SA_GLOBAL_STATE
+                delta_energy[(long long)var * total_threads + global_tid] =
+#else
                 delta_energy[var] =
+#endif
                     get_flip_energy_unpacked(
                         var, unpacked_state,
                         csr_row_ptr, csr_col_ind,
+#ifdef QUIP_SA_GLOBAL_STATE
+                        my_J, N, my_h, total_threads, global_tid);
+#else
                         my_J, N, my_h);
+#endif
             }
 
             // Initial energy (h + J terms)
             energy_t current_energy = 0;
             for (int i = 0; i < N; i++) {
+#ifdef QUIP_SA_GLOBAL_STATE
+                signed char spin_i = unpacked_state[(long long)i * total_threads + global_tid];
+#else
                 signed char spin_i = unpacked_state[i];
+#endif
                 current_energy +=
+#ifdef QUIP_SA_COEF_F32
+                    __ldg(&my_h[i]) * spin_i;
+#else
                     (int)__ldg(&my_h[i]) * spin_i;
+#endif
+#ifdef QUIP_SA_DENSE
+                const int start = i * N;
+                const int end = start + N;
+#else
                 const int start =
                     __ldg(&csr_row_ptr[i]);
                 const int end =
                     __ldg(&csr_row_ptr[i + 1]);
+#endif
                 for (int p = start; p < end; ++p) {
+#ifdef QUIP_SA_DENSE
+                    const int j = p - start;
+#else
                     const int j =
                         __ldg(&csr_col_ind[p]);
+#endif
                     if (j > i) {
                         const coef_t Jij =
                             __ldg(&my_J[p]);
                         const signed char spin_j =
+#ifdef QUIP_SA_GLOBAL_STATE
+                            unpacked_state[(long long)j * total_threads + global_tid];
+#else
                             unpacked_state[j];
+#endif
                         current_energy +=
                             Jij * spin_i * spin_j;
                     }
@@ -335,35 +436,60 @@ __global__ void cuda_sa_self_feeding(
                     break;
                 }
 #ifdef QUIP_SA_WIDE
-                const long long rung_beta = __ldg(&beta_fixed[(long long)slot_idx * num_betas + beta_idx]);
-                const int rung_cut = __ldg(&delta_cut[(long long)slot_idx * num_betas + beta_idx]);
+                const long long rung_beta = __ldg(&beta_fixed[beta_idx]);
+                const int rung_cut = __ldg(&delta_cut[beta_idx]);
 #else
                 float beta = __ldg(
-                    &beta_schedule[(long long)slot_idx * num_betas + beta_idx]);
+                    &beta_schedule[beta_idx]);
+#ifndef QUIP_SA_COEF_F32
                 float threshold = 22.18f / beta;
+#endif
 #endif
 
                 for (int sweep = 0;
                      sweep < sweeps_per_beta;
                      sweep++) {
+                    // One draw per sweep picks the node that sits it out.
+                    // The last sweep of the anneal leaves none out, so every
+                    // node is settled at the coldest rung; the draw is made
+                    // either way.
+                    const unsigned int sit_out_draw = xorshift32(rng_state);
+                    const bool last_sweep =
+                        beta_idx == num_betas - 1 && sweep == sweeps_per_beta - 1;
+                    const unsigned int skip =
+                        last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, N);
                     for (int var = 0; var < N; var++) {
+                        if ((unsigned int)var == skip) {
+                            continue;
+                        }
                         delta_t de =
+#ifdef QUIP_SA_GLOBAL_STATE
+                            delta_energy[(long long)var * total_threads + global_tid];
+#else
                             delta_energy[var];
+#endif
 
 #ifdef QUIP_SA_WIDE
                         if (de > rung_cut) {
                             continue;
                         }
                         bool flip_spin = false;
-                        if (de < 0) {
+                        if (de <= 0) {
                             flip_spin = true;
-                        } else if (de == 0) {
-                            flip_spin = zero_delta_flip(rng_state);
                         } else {
                             const unsigned int r = xorshift32(rng_state);
                             flip_spin =
                                 (long long)de * rung_beta
                                 < __ldg(&neglog_table[r & NEGLOG_MASK]);
+                        }
+#elif defined(QUIP_SA_COEF_F32)
+                        // Match the real MSA acceptance with this thread's draw.
+                        // 23 bits keep k + 0.5f exact and the uniform below 1.
+                        bool flip_spin = de <= 0;
+                        if (!flip_spin) {
+                            const unsigned int draw = xorshift32(rng_state);
+                            const float u = ((float)(draw >> 9) + 0.5f) * 1.1920929e-7f;
+                            flip_spin = u < __expf(-beta * de);
                         }
 #else
                         if (de >= threshold) {
@@ -371,10 +497,8 @@ __global__ void cuda_sa_self_feeding(
                         }
                         bool flip_spin = false;
 
-                        if (de < 0) {
+                        if (de <= 0) {
                             flip_spin = true;
-                        } else if (de == 0) {
-                            flip_spin = zero_delta_flip(rng_state);
                         } else {
                             const float accept_prob =
                                 __expf(
@@ -396,11 +520,19 @@ __global__ void cuda_sa_self_feeding(
 
                             const signed char
                                 var_spin =
+#ifdef QUIP_SA_GLOBAL_STATE
+                                    unpacked_state[(long long)var * total_threads + global_tid];
+#else
                                     unpacked_state[
                                         var];
+#endif
                             const signed char
                                 multiplier =
                                     4 * var_spin;
+#ifdef QUIP_SA_DENSE
+                            const int start = var * N;
+                            const int end = start + N;
+#else
                             const int start =
                                 __ldg(
                                     &csr_row_ptr[
@@ -409,28 +541,61 @@ __global__ void cuda_sa_self_feeding(
                                 __ldg(
                                     &csr_row_ptr[
                                         var + 1]);
+#endif
                             for (int p = start;
                                  p < end; ++p) {
+#ifdef QUIP_SA_DENSE
+                                const int neighbor = p - start;
+                                if (neighbor == var) continue;
+#else
                                 const int neighbor =
                                     __ldg(
                                         &csr_col_ind[
                                             p]);
+#endif
                                 const coef_t
                                     Jij = __ldg(
                                         &my_J[p]);
                                 const signed char
                                     ns =
+#ifdef QUIP_SA_GLOBAL_STATE
+                                        unpacked_state[(long long)neighbor * total_threads + global_tid];
+#else
                                         unpacked_state[
                                             neighbor];
+#endif
+#ifdef QUIP_SA_COEF_F32
+                                delta_t* neighbor_delta = &delta_energy[
+#ifdef QUIP_SA_GLOBAL_STATE
+                                    (long long)neighbor * total_threads + global_tid];
+#else
+                                    neighbor];
+#endif
+                                // 4*J may overflow even when the updated delta fits.
+                                *neighbor_delta = fmaf((float)(multiplier * ns), Jij, *neighbor_delta);
+#else
+#ifdef QUIP_SA_GLOBAL_STATE
+                                delta_energy[(long long)neighbor * total_threads + global_tid] +=
+#else
                                 delta_energy[
                                     neighbor] +=
+#endif
                                     multiplier
                                     * Jij * ns;
+#endif
                             }
 
+#ifdef QUIP_SA_GLOBAL_STATE
+                            unpacked_state[(long long)var * total_threads + global_tid] =
+#else
                             unpacked_state[var] =
+#endif
                                 -var_spin;
+#ifdef QUIP_SA_GLOBAL_STATE
+                            delta_energy[(long long)var * total_threads + global_tid] = -de;
+#else
                             delta_energy[var] = -de;
+#endif
                         }
                     }
                 }
@@ -443,6 +608,19 @@ __global__ void cuda_sa_self_feeding(
                 // as `unpacked_state` it packs: a fixed size here would be
                 // overrun by any N above `size * 8`, and the two must not
                 // drift apart.
+#ifdef QUIP_SA_GLOBAL_STATE
+                signed char* out_sample = &slot_samples[
+                    sample_base + (long long)tid * max_packed_size];
+                for (int b = 0; b < packed_size; b++) {
+                    unsigned char packed = 0;
+                    for (int bit = 0; bit < 8 && b * 8 + bit < N; bit++) {
+                        if (unpacked_state[(long long)(b * 8 + bit) * total_threads + global_tid] < 0)
+                            packed |= 1u << bit;
+                    }
+                    out_sample[b] = (signed char)packed;
+                }
+
+#else
                 signed char packed_state[(QUIP_MAX_NODES + 7) / 8];
                 for (int b = 0; b < packed_size; b++)
                     packed_state[b] = 0;
@@ -460,6 +638,7 @@ __global__ void cuda_sa_self_feeding(
                 for (int b = 0; b < packed_size; b++)
                     out_sample[b] = packed_state[b];
 
+#endif
                 // Write energy to output
                 slot_energies[energy_base + tid] =
                     (int)current_energy;
