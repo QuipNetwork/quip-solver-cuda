@@ -610,8 +610,8 @@ fn distinct_rows(spins: impl Iterator<Item = Vec<i8>>) -> usize {
 fn dense_reads_do_not_collapse_to_one_configuration() {
     let device = open();
     let reads = msa_device_reads(&device.limits);
-    // A long anneal can end every read in the ground state and its global
-    // flip, so only the 16-sweep anneal must keep an eighth of reads apart.
+    // A long anneal can end every read in the ground state, so only the
+    // 16-sweep anneal must keep an eighth of reads apart.
     for sweeps in [16, 64, 4_096] {
         let p = params(&device, sweeps);
         let binary = sample_one(&device, &sk(28, 7), &p, KernelKind::Msa).unwrap();
@@ -633,6 +633,13 @@ fn dense_reads_do_not_collapse_to_one_configuration() {
             ));
         }
         eprintln!("{sweeps} sweeps, {reads} reads: {counts:?}");
+        // A weighted model has a field on every spin, so its ground state is
+        // unique: after 4,096 sweeps every read can sit in it, and one row
+        // is convergence, not collapse. The short anneals test collapse, and
+        // tests/rng_streams_gpu.rs tests it at a fixed beta on every path.
+        if sweeps == 4_096 {
+            continue;
+        }
         for (name, distinct) in counts {
             let floor = if sweeps == 16 { reads / 8 } else { 1 };
             assert!(

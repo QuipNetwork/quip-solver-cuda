@@ -263,14 +263,6 @@ fn ferro_ground_milli(n: usize, scale_j: i64, scale_h: i64) -> i64 {
     -1000 * (n * (n - 1) / 2 * scale_j + n * scale_h)
 }
 
-/// Every read (one per lane) must sit at the ground energy, so a wrong
-/// field in any lane group of the dense path shows.
-fn assert_all_ground(reads: &[quip_solver_cuda::SamplerResult], ground: i64, what: &str) {
-    for (i, r) in reads.iter().enumerate() {
-        assert_eq!(r.energy_milli, ground, "{what}: read {i}");
-    }
-}
-
 /// Every read must sit in one of the ferromagnet's two minima, and at least
 /// three in four in the ground state. A wrong field in a lane leaves a read
 /// at another energy.
@@ -313,12 +305,8 @@ fn msa_reaches_ground_states_at_degree_21_and_62_on_every_lane() {
 /// Seed for the chunked ground-state cases.
 ///
 /// The ferromagnet has a second minimum with every spin against the field.
-/// The lanes of a unit word share their threshold draws, so a unit run either
-/// puts all 64 reads in the ground state or cools the whole word into that
-/// other minimum. Over 200 seeds the second happened in about one run in ten.
-/// This seed puts every read of the unit cases in the ground state. A
-/// weighted lane has its own draws, so some of its reads take the other
-/// minimum on any seed.
+/// Every lane has its own draws, unit lanes included (QUI-2590), so some reads
+/// of any seed take that minimum, and `assert_ferro_minima` accepts both.
 const CHUNKED_GROUND_SEED: u64 = 5;
 
 fn assert_chunked_ground(nodes: usize, lane: Option<MsaLane>, sweeps: usize) {
@@ -341,13 +329,9 @@ fn assert_chunked_ground(nodes: usize, lane: Option<MsaLane>, sweeps: usize) {
     assert_eq!(reads.len(), params.num_reads);
     let ground = ferro_ground_milli(nodes, i64::from(coupling), i64::from(field));
     let what = format!("{lane:?} K_{nodes}");
-    if lane.is_some() {
-        // Every field flips sign with the spins: the bond energy stays.
-        let against_field = ferro_ground_milli(nodes, i64::from(coupling), -i64::from(field));
-        assert_ferro_minima(&reads, ground, against_field, &what);
-    } else {
-        assert_all_ground(&reads, ground, &what);
-    }
+    // Every field flips sign with the spins: the bond energy stays.
+    let against_field = ferro_ground_milli(nodes, i64::from(coupling), -i64::from(field));
+    assert_ferro_minima(&reads, ground, against_field, &what);
 }
 
 macro_rules! chunked_ground_tests {

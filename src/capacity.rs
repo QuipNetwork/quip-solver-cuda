@@ -707,9 +707,9 @@ pub const MSA_MAX_DEGREE: usize = 62;
 /// one spin.
 pub const MSA_STATIC_SHARED_BYTES: usize = 16;
 
-/// Dynamic shared memory the msa kernel uses outside the spin state: the
-/// 8192-byte threshold row plus 64 `u64` acceptance cuts (`MSA_ROW` and
-/// `MSA_MAX_FIELD + 1` in `kernels/msa.cu`).
+/// Dynamic shared memory the msa kernel uses outside the spin state: 8192
+/// bytes plus 64 `u64` of scratch (`MSA_ROW` and `MSA_MAX_FIELD + 1` in
+/// `kernels/msa.cu`), where the packed path keeps its threshold table.
 pub const MSA_FIXED_SHARED_BYTES: usize = 8192 + 64 * 8;
 
 /// Dynamic shared memory one msa block may ask for on a device with this
@@ -915,8 +915,8 @@ pub fn msa_max_model(
 #[must_use]
 pub fn msa_max_nodes(limits: &DeviceLimits, reads: usize) -> usize {
     // `msa.cu` uses int for N * words and the final block-sized loop
-    // increment. Its var + MSA_ROW_MASK also needs 8191 nodes of headroom,
-    // which covers N + 7, sample packing and the colour-loop increment.
+    // increment. 8191 nodes of headroom cover N + 7, sample packing and the
+    // colour-loop increment.
     let words = reads.max(1).div_ceil(MSA_LANES).checked_next_power_of_two();
     let Some(words) = words else { return 0 };
     let ceiling = (i32::MAX as usize - MSA_THREADS_PER_NONCE as usize)
