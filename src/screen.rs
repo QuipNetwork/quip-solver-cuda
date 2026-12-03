@@ -30,7 +30,6 @@ const SCREEN_SRC: &str = include_str!("../kernels/screen.cu");
 pub const MAX_DEGREE: usize = 20;
 /// One probe group is indivisible. This sweep cap bounds stop latency.
 pub const MAX_PROBE_SWEEPS: usize = 2048;
-const ROW: usize = 8192;
 const CUT_ENTRIES: usize = 64;
 const STATIC_SHARED_BYTES: usize = 128;
 
@@ -189,7 +188,7 @@ impl ScreenDomain {
         if edges.len() >= 0xffff {
             return Err(NotScreenable::EdgeCount(edges.len()));
         }
-        let shared = CUT_ENTRIES * 8 + n * 4 + edges.len().div_ceil(16) * 16 + ROW;
+        let shared = CUT_ENTRIES * 8 + n * 4 + edges.len().div_ceil(16) * 16;
         check_shared(shared, budget)?;
         let mut adj = vec![u32::MAX; n * MAX_DEGREE];
         let mut degree = vec![0usize; n];
@@ -307,6 +306,38 @@ impl<'a> Screen<'a> {
     /// A different device may refuse the shape's shared memory. Compilation,
     /// module loading, allocation, and driver failures are returned separately.
     pub fn open(device: &'a CudaDevice, shape: ScreenShape) -> Result<Self, ScreenError> {
+        let (schedule, sweeps_per_beta) = build_beta_schedule(
+            &shape.topo.unit_graph,
+            shape.params.sweeps,
+            1,
+            None,
+            BetaSchedule::Geometric,
+            1.0,
+        );
+        Self::open_with_schedule(device, shape, &schedule, sweeps_per_beta)
+    }
+
+    /// Open a screen that runs every sweep at one beta, for the fixed-beta
+    /// Boltzmann test in `tests/rng_streams_gpu.rs`.
+    ///
+    /// # Errors
+    /// As [`Screen::open`].
+    #[doc(hidden)]
+    pub fn open_at_beta(
+        device: &'a CudaDevice,
+        shape: ScreenShape,
+        beta: f32,
+    ) -> Result<Self, ScreenError> {
+        let sweeps = shape.params.sweeps;
+        Self::open_with_schedule(device, shape, &[beta], sweeps)
+    }
+
+    fn open_with_schedule(
+        device: &'a CudaDevice,
+        shape: ScreenShape,
+        schedule: &[f32],
+        sweeps_per_beta: usize,
+    ) -> Result<Self, ScreenError> {
         let ScreenShape {
             topo,
             params,
@@ -340,15 +371,7 @@ impl<'a> Screen<'a> {
             CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
             i32::try_from(need).map_err(|e| ScreenError::Param(e.to_string()))?,
         )?;
-        let (schedule, sweeps_per_beta) = build_beta_schedule(
-            &topo.unit_graph,
-            params.sweeps,
-            1,
-            None,
-            BetaSchedule::Geometric,
-            1.0,
-        );
-        let cut = cut_table(&schedule);
+        let cut = cut_table(schedule);
         let streams = device.stream_pool.take();
         let stream = Arc::clone(&streams.compute);
         Ok(Self {
@@ -754,15 +777,15 @@ mod tests {
     #[test]
     fn shared_budget_includes_padding_and_static_memory() {
         let view = ring(6);
-        // 512 cut + 24 state + 16 padded signs + 8192 row + 128 lane counts.
-        let need = 8872;
+        // 512 cut + 24 state + 16 padded signs + 128 lane counts.
+        let need = 680;
         let params = ScreenParams::default();
         assert!(ScreenDomain::check_with_budget(&view, params, need).is_ok());
         assert!(matches!(
             ScreenDomain::check_with_budget(&view, params, need - 1),
             Err(NotScreenable::SharedMemory {
-                need: 8872,
-                have: 8871
+                need: 680,
+                have: 679
             })
         ));
     }

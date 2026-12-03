@@ -24,22 +24,20 @@
 //
 // The Metropolis step is msa.cu's (Isakov et al. 2015): with c the coupling
 // sign bit and b the spin bit, l = c ^ b_i ^ b_j marks a satisfied bond; the
-// d incident bonds are summed into bit planes and a lane flips when
-// L <= (d + M) / 2, M a geometric draw shared by all lanes, read from a
-// per-rung threshold row at a random per-sweep offset. Spins update one colour
-// class at a time. There is no field term (h = 0 is a host precondition).
+// d incident bonds are summed into bit planes. A flip costs c = 2L - d steps
+// of 2 beta, and each lane draws for itself through bit-sliced Bernoulli masks
+// (scr_metropolis). Spins update one colour class at a time. There is no field
+// term (h = 0 is a host precondition).
 //
 // Energy per lane is computed on the device: E = nnz - 2 * (satisfied bonds),
 // in energy units. `tests/screen_gpu.rs` checks it against energy_milli.
 //
 // Shared memory per block: 64 u64 thresholds + n u32 spin words + nnz bytes of
-// coupling signs (padded to 16) + SCR_ROW threshold row. 68.5 KB at 4,577 nodes
-// and 41,514 edges, so the screen needs >= 69 KB opt-in shared memory per block
-// (Volta and Ampere and newer; not Turing).
+// coupling signs (padded to 16). 60,340 bytes at 4,577 nodes and 41,514 edges,
+// above the 48 KB default, so the screen opts in to more shared memory per
+// block.
 
 #define SCR_MAX_DEG   20
-#define SCR_ROW       8192
-#define SCR_ROW_MASK  8191
 #define SCR_MAX_FIELD 63
 #define SCR_PLANES    5
 #define SCR_MAX_COUNT 31
@@ -52,9 +50,6 @@ typedef unsigned long long u64;
 
 extern "C" {
 
-__device__ __forceinline__ u64 scr_xs64(u64 &s) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
-}
 __device__ __forceinline__ u64 scr_splitmix64(u64 x) {
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -62,6 +57,34 @@ __device__ __forceinline__ u64 scr_splitmix64(u64 x) {
     return x ^ (x >> 31);
 }
 __device__ __forceinline__ u32 scr_rotl(u32 v, int c) { return (v << c) | (v >> (32 - c)); }
+
+// xoshiro128++ (Blackman and Vigna, 2019), the generator of the MSA and SA
+// kernels: four 32-bit words of state, period 2^128 - 1.
+struct ScrRng {
+    u32 a, b, c, d;
+
+    // splitmix64 is a bijection that maps zero to a value that is not zero,
+    // so the four words are never all zero.
+    __device__ __forceinline__ void seed(u64 x) {
+        const u64 s0 = scr_splitmix64(x);
+        const u64 s1 = scr_splitmix64(s0);
+        a = (u32)s0; b = (u32)(s0 >> 32); c = (u32)s1; d = (u32)(s1 >> 32);
+    }
+
+    __device__ __forceinline__ u32 next() {
+        const u32 r = scr_rotl(a + d, 7) + a;
+        const u32 t = b << 9;
+        c ^= a; d ^= b; b ^= c; a ^= d; c ^= t;
+        d = scr_rotl(d, 11);
+        return r;
+    }
+};
+
+// Two streams per thread give the two words of a Bernoulli step, so their
+// generator steps overlap.
+struct ScrStreams {
+    ScrRng x, y;
+};
 #define SCR_QR(a, b, c, d) \
     a += b; d ^= a; d = scr_rotl(d, 16); \
     c += d; b ^= c; b = scr_rotl(b, 12); \
@@ -123,8 +146,68 @@ __device__ __forceinline__ u32 scr_le(const u32* planes, int limit) {
     return ~ge;
 }
 
+// True on every thread of the warp while any of them holds `x`, so the
+// Bernoulli loops run in step across the warp (msa.cu, warp_any).
+__device__ __forceinline__ bool scr_warp_any(bool x) {
+    return __any_sync(__activemask(), x);
+}
+
+// One bit of the comparison of each open lane's uniform with p (msa.cu,
+// compare_bit).
+__device__ __forceinline__ void scr_compare_bit(u64 p, int b, u32 r, u32 &below, u32 &open) {
+    if ((p >> b) & 1ull) {
+        below |= open & ~r;
+        open &= r;
+    } else {
+        open &= ~r;
+    }
+}
+
+// Lanes of `care` whose own uniform falls below p / 2^64, to 32 bits
+// (msa.cu, bernoulli_lanes). Lanes outside `care` are zero.
+__device__ __forceinline__ u32 scr_bernoulli(u64 p, u32 care, ScrStreams &rs) {
+    u32 below = 0u;
+    u32 open = care;
+    for (int b = 63; b > 31 && scr_warp_any(open != 0u); b -= 2) {
+        const u32 r0 = rs.x.next();
+        const u32 r1 = rs.y.next();
+        scr_compare_bit(p, b, r0, below, open);
+        scr_compare_bit(p, b - 1, r1, below, open);
+    }
+    return below;
+}
+
+// MANDATORY: every lane draws for itself. Lanes that share a draw make the
+// same move in the same state, so the reads of a nonce merge
+// (tests/rng_streams_gpu.rs).
+//
+// Lanes that flip, as msa.cu's metropolis_lanes: a lane with c = 2L - d <= 0
+// flips, and a lane with c > 0 flips with probability q^c, q = exp(-2 beta).
+// q1 = q and q2 = q^2: after the first step the costs step by two.
+__device__ __forceinline__ u32 scr_metropolis(
+    const u32* planes, int d, u64 q1, u64 q2, ScrStreams &rs) {
+    const int half = d >> 1;
+    u32 settled = scr_le(planes, half);
+    u32 accept = settled;
+    u32 alive = ~settled;
+    if (!scr_warp_any(alive != 0u)) {
+        return accept;
+    }
+    alive = scr_bernoulli((d & 1) ? q1 : q2, alive, rs);
+    for (int j = 1; scr_warp_any(alive != 0u); ++j) {
+        // Every count is at most d, so scr_le admits every lane once
+        // half + j reaches d.
+        const u32 upto = scr_le(planes, half + j);
+        accept |= upto & ~settled & alive;
+        alive &= ~upto;
+        settled = upto;
+        alive = scr_bernoulli(q2, alive, rs);
+    }
+    return accept;
+}
+
 // grid = groups, block = SCR_THREADS, dynamic shared =
-// (SCR_MAX_FIELD + 1) * 8 + n_nodes * 4 + round_up(nnz, 16) + SCR_ROW bytes.
+// (SCR_MAX_FIELD + 1) * 8 + n_nodes * 4 + round_up(nnz, 16) bytes.
 __global__ void __launch_bounds__(SCR_THREADS) quip_screen_probe(
     const u32* __restrict__ keys,          // [groups * npg * 8] nonce key words, little-endian
     int reads_log2,                        // 2..5: 4..32 reads per nonce
@@ -151,7 +234,6 @@ __global__ void __launch_bounds__(SCR_THREADS) quip_screen_probe(
     u64* cut = scr_smem;
     u32* state = (u32*)(cut + (SCR_MAX_FIELD + 1));
     unsigned char* j8 = (unsigned char*)(state + n_nodes);
-    unsigned char* row = j8 + ((nnz + 15) & ~15);
     __shared__ int lane_count[32];
 
     const int tid = threadIdx.x;
@@ -193,9 +275,10 @@ __global__ void __launch_bounds__(SCR_THREADS) quip_screen_probe(
 
     // ---- 2. anneal
     const u64 slot_seed = scr_splitmix64(((u64)base_seed << 20) ^ (u64)group);
-    u64 rng = scr_splitmix64(slot_seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull));
-    if (rng == 0) rng = 0xdeadbeefcafef00dull;
-    for (int i = tid; i < n_nodes; i += blockDim.x) state[i] = (u32)scr_xs64(rng);
+    ScrStreams rs;
+    rs.x.seed(slot_seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull));
+    rs.y.seed(slot_seed ^ ((u64)(tid + 1) * 0xD1B54A32D192ED03ull));
+    for (int i = tid; i < n_nodes; i += blockDim.x) state[i] = rs.x.next();
     __syncthreads();
 
     for (int beta_idx = 0; beta_idx < num_betas; ++beta_idx) {
@@ -206,24 +289,13 @@ __global__ void __launch_bounds__(SCR_THREADS) quip_screen_probe(
         if (group == 0 && beta_idx == 0 && dbg_cut) {
             for (int i = tid; i <= SCR_MAX_FIELD; i += blockDim.x) dbg_cut[i] = cut[i];
         }
-        for (int i = tid; i < SCR_ROW; i += blockDim.x) {
-            u64 u = scr_xs64(rng);
-            int lo = 0, hi = SCR_MAX_FIELD + 1;
-            #pragma unroll
-            for (int step = 0; step < 6; ++step) {
-                int mid = (lo + hi) >> 1;
-                if (u < cut[mid]) lo = mid; else hi = mid;
-            }
-            row[i] = (unsigned char)lo;
-        }
-        __syncthreads();
+        const u64 q1 = cut[1];
+        const u64 q2 = cut[2];
         for (int sweep = 0; sweep < sweeps_per_beta; ++sweep) {
             const u64 sweep_hash = scr_splitmix64(slot_seed ^ ((u64)beta_idx << 20) ^ (u64)sweep);
-            const int off = (int)(sweep_hash & SCR_ROW_MASK);
             // One node sits each sweep but the last out, as in the MSA kernel
             // this probe predicts (msa.cu, sit_out_node): the node comes from
-            // the high half of the hash that gives the row offset. -1 matches
-            // no node.
+            // the high half of the hash. -1 matches no node.
             const bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta - 1;
             const int skip = (last_sweep || n_nodes < 2)
                 ? -1
@@ -256,10 +328,7 @@ __global__ void __launch_bounds__(SCR_THREADS) quip_screen_probe(
                     }
                     u32 planes[SCR_PLANES];
                     scr_popcount20(x, planes);
-                    const int m = row[(var + off) & SCR_ROW_MASK];
-                    const int limit = (d + m) >> 1;
-                    const u32 accept = (limit >= d) ? ~0u : scr_le(planes, limit);
-                    state[var] = bi ^ accept;
+                    state[var] = bi ^ scr_metropolis(planes, d, q1, q2, rs);
                 }
                 __syncthreads();
             }

@@ -3,10 +3,10 @@
 //! When the replicas of a job share a random draw, they merge into a few
 //! states, and the job returns copies of one read. This defect has come back
 //! many times (the CPU MSA, the weighted MSA lanes in QUI-2554, the unit MSA
-//! kernel in QUI-2590), each time in a path no test sampled at a fixed
-//! temperature. The tests listed here catch it. This file fails when one of
-//! them is deleted or loses its `#[test]` attribute, or when CI stops running
-//! ignored tests. Do not remove an entry to make this file pass: removing a
+//! kernel and the lease probe screen in QUI-2590), each time in a path no
+//! test sampled at a fixed temperature. The tests listed here catch it. This
+//! file fails when one of them is deleted or loses its `#[test]` attribute,
+//! or when CI stops running ignored tests. Do not remove an entry to make this file pass: removing a
 //! test reintroduces the bug.
 
 use std::path::Path;
@@ -16,6 +16,10 @@ const MANDATORY: &[(&str, &str)] = &[
     (
         "tests/rng_streams_gpu.rs",
         "sa_ring_matches_boltzmann_at_fixed_beta",
+    ),
+    (
+        "tests/rng_streams_gpu.rs",
+        "screen_ring_matches_boltzmann_at_fixed_beta",
     ),
     (
         "tests/rng_streams_gpu.rs",

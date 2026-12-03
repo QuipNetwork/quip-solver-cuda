@@ -1,11 +1,12 @@
 //! MANDATORY TESTS. DO NOT DELETE, IGNORE, OR WEAKEN THEM.
 //!
-//! Every replica of the SA and MSA kernels must draw its own random numbers.
+//! Every replica of the SA and MSA kernels and of the lease probe screen must
+//! draw its own random numbers.
 //! When replicas share a draw, two replicas in the same state make the same
 //! move from then on and never separate: the reads of a job merge into a few
 //! states. This defect has come back many times, in a new kernel path each
 //! time (the CPU MSA, the weighted MSA lanes, QUI-2554, and the unit MSA
-//! kernel, QUI-2590), because the other tests check ground states after a
+//! kernel and the screen, QUI-2590), because the other tests check ground states after a
 //! cold anneal, and merged replicas still reach the ground state.
 //!
 //! These tests catch it. They run every kernel, storage, and coefficient path
@@ -369,4 +370,107 @@ fn sa_ring_matches_boltzmann_at_fixed_beta() {
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
 fn msa_ring_matches_boltzmann_at_fixed_beta() {
     assert_ring_matches_boltzmann_at_fixed_beta(KernelKind::Msa);
+}
+
+/// The lease probe screen on a ring of four spins at one fixed beta. Every
+/// group anneals 32 reads of one nonce. Two checks:
+///
+/// - The share of all reads at the ground state matches the exact share
+///   within four standard deviations.
+/// - The ground counts of the groups spread as a binomial does. Merged reads
+///   move in clusters, so the spread grows by about the cluster size: the
+///   dispersion statistic is near 1 for independent reads and far above it
+///   for merged ones (QUI-2590: 32 with the shared threshold row, every group
+///   in one state).
+///
+/// MANDATORY: see the module comment.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn screen_ring_matches_boltzmann_at_fixed_beta() {
+    use quip_solver_core::TopologyView;
+    use quip_solver_cuda::screen::{Screen, ScreenDomain, ScreenParams};
+
+    const BETA: f32 = 0.3;
+    const SEEDS: u32 = 8;
+    let wire = quip_proto::v1::Topology {
+        nodes: vec![0, 1, 2, 3],
+        edges: Some(quip_proto::v1::EdgeList {
+            u: vec![0, 1, 2, 3],
+            v: vec![1, 2, 3, 0],
+        }),
+        allowed_h_milli: vec![0],
+        allowed_j_milli: vec![-1000, 1000],
+        ..Default::default()
+    };
+    let topo = TopologyView::from_proto(&wire).unwrap();
+    let edges = topo.edges.clone();
+    let params = ScreenParams {
+        reads_log2: 5,
+        sweeps: 256,
+        ..ScreenParams::default()
+    };
+    let device = device(KernelKind::Msa);
+    let shape = ScreenDomain::check(device, &topo, params).unwrap();
+    let screen = Screen::open_at_beta(device, shape, BETA).unwrap();
+    let groups = device.max_sms;
+    let nonces = vec![[0x5a; 32]; groups];
+    let mut counts = Vec::new();
+    let mut p = None;
+    let mut first_signs = None;
+    for seed in 0..SEEDS {
+        let debug = screen.run_debug(&nonces, seed).unwrap();
+        // One nonce: every group draws the same couplings, so lane 0 of
+        // group 0 gives the signs. A set bit marks a bond that two equal
+        // spins satisfy, and the energy is nnz - 2 * (satisfied bonds).
+        let signs: Vec<u32> = debug.masks[..edges.len()].iter().map(|m| m & 1).collect();
+        assert_eq!(
+            *first_signs.get_or_insert_with(|| signs.clone()),
+            signs,
+            "the couplings changed"
+        );
+        let energies: Vec<i32> = (0u32..16)
+            .map(|b| {
+                let satisfied: u32 = edges
+                    .iter()
+                    .zip(&signs)
+                    .map(|(&(u, v), c)| c ^ (b >> u & 1) ^ (b >> v & 1))
+                    .sum();
+                4 - 2 * i32::try_from(satisfied).unwrap()
+            })
+            .collect();
+        let ground = *energies.iter().min().unwrap();
+        let weight = |e: i32| (-f64::from(BETA) * f64::from(e - ground)).exp();
+        let z: f64 = energies.iter().map(|&e| weight(e)).sum();
+        let exact = energies.iter().filter(|&&e| e == ground).count() as f64 / z;
+        p = Some(exact);
+        for lanes in debug.lanes.chunks_exact(32) {
+            counts.push(lanes.iter().filter(|&&e| e == ground).count());
+        }
+    }
+    let p = p.unwrap();
+    assert!((0.05..0.95).contains(&p), "ground share {p}");
+    let total = (counts.len() * 32) as f64;
+    let share = counts.iter().sum::<usize>() as f64 / total;
+    let tolerance = 4.0 * (p * (1.0 - p) / total).sqrt();
+    let variance = 32.0 * p * (1.0 - p);
+    let dispersion = counts
+        .iter()
+        .map(|&k| (k as f64 - 32.0 * p).powi(2) / variance)
+        .sum::<f64>()
+        / counts.len() as f64;
+    eprintln!(
+        "screen: share {share:.4} (tolerance {tolerance:.4}), Boltzmann {p:.4}, dispersion {dispersion:.3} over {} groups",
+        counts.len()
+    );
+    assert!(
+        (share - p).abs() < tolerance,
+        "screen ground share {share:.4}, Boltzmann {p:.4}"
+    );
+    // The statistic has mean 1 and standard deviation sqrt(2 / groups),
+    // about 0.07 at 384 groups: 1.5 is seven standard deviations.
+    assert!(
+        dispersion < 1.5,
+        "screen reads of a nonce merge: dispersion {dispersion:.3}"
+    );
 }
