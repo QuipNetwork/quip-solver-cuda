@@ -145,7 +145,8 @@ in `quip-solver-cpu`'s `quip-cpu-msa` (Isakov, Zintchenko, Rønnow, Troyer,
 192, 2015). 64 replicas share one 64-bit word per spin. A job of 128 reads is
 two words. The Metropolis test is an integer comparison against a per-rung
 threshold table. Spins update one color class at a time, with the same greedy
-coloring the Gibbs kernel uses. One block anneals one problem in shared
+coloring the Gibbs kernel uses. A flip that leaves the energy unchanged passes
+15 times in 16, as in SA. One block anneals one problem in shared
 memory. The full MSA kernel computes no energies. The host rescores every sample with
 `energy_milli`, so results are consensus-scored like the other kernels.
 

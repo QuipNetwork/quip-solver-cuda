@@ -93,9 +93,14 @@
 // denser model to a weighted build. That build takes any degree and keeps
 // the first MSA_MAX_DEG neighbours of a spin in registers.
 #define MSA_MAX_DEG   20
+// Draws of 65536 that take a flip which leaves the energy unchanged: 15 in
+// 16. A colour class that always takes such a flip moves the walls of a
+// zero-field model in step, so two walls do not meet. Any probability below
+// one keeps detailed balance. sa.cu has the same rule.
+#define MSA_ZERO_ACCEPT 61440
 
 // Coefficient width. The default build is the unit-weight kernel every
-// mining job runs, and its preprocessed source is byte-for-byte today's.
+// mining job runs.
 // -DQUIP_MSA_WEIGHTED builds the weighted kernel (QUI-1641, after the CPU
 // design in QUI-1398): i32 coefficients and a per-lane local field. Exactly
 // one lane arithmetic is chosen: QUIP_MSA_LANE_I32 (integer-only Metropolis
@@ -216,21 +221,23 @@ __device__ __forceinline__ unsigned int msa_lane_ok(
 #ifdef QUIP_MSA_LANE_I32
     const unsigned int k = (unsigned int)(d >> (16 * slot)) & NEGLOG_MASK;
     if (table) {
-        // A cost at or below zero is index 0 or wraps past kt_last. Either
-        // entry may reject, and the first term accepts.
-        return (unsigned int)(g <= 0)
+        // A cost below zero wraps past kt_last, whose entry rejects, and
+        // the first term accepts. Entry 0 is MSA_ZERO_ACCEPT.
+        return (unsigned int)(g < 0)
             | (unsigned int)(k < (unsigned int)kt[min((unsigned int)g, kt_last)]);
     }
     // No table at this rung: the test of the -ln(u) table itself. The clamp
     // keeps the product in range where the cut already rejects.
     const int de = min(max(2 * g, 0), rung_cut);
-    return (unsigned int)(g <= 0)
-        | ((unsigned int)(2 * g <= rung_cut)
+    return (unsigned int)(g < 0)
+        | ((unsigned int)(g == 0) & (unsigned int)(k < MSA_ZERO_ACCEPT))
+        | ((unsigned int)(g > 0) & (unsigned int)(2 * g <= rung_cut)
            & (unsigned int)((long long)de * rung_beta < __ldg(&neglog_table[k])));
 #else
     // 23 bits keep k + 0.5f exact, so u never reaches 1.0f.
     const float u = ((float)((d >> (32 * slot + 9)) & 0x7fffffull) + 0.5f) * 1.1920929e-7f;
-    return (unsigned int)(g <= 0) | (unsigned int)(u < __expf(-beta * (float)(2 * g)));
+    const float p = (g == 0) ? MSA_ZERO_ACCEPT * 1.52587890625e-5f : __expf(-beta * (float)(2 * g));
+    return (unsigned int)(g < 0) | (unsigned int)(u < p);
 #endif
 }
 
@@ -616,21 +623,23 @@ __global__ void cuda_msa_self_feeding(
             float beta = __ldg(&beta_schedule[(long long)slot_idx * num_betas + beta_idx]);
 #ifndef QUIP_MSA_WEIGHTED
             if (tid <= MSA_MAX_FIELD) {
-                double p = exp(-2.0 * (double)beta * (double)tid);
+                // cut[0] is the zero-cost flip: MSA_ZERO_ACCEPT, raised to
+                // cut[1] on a rung hot enough that a cost of 2 passes more.
+                double p = (tid == 0)
+                    ? fmax(MSA_ZERO_ACCEPT / 65536.0, exp(-2.0 * (double)beta))
+                    : exp(-2.0 * (double)beta * (double)tid);
                 cut[tid] = (p >= 1.0) ? ~0ull : (u64)(p * 18446744073709551616.0);
             }
             __syncthreads();
 
-            // Threshold row for this rung: each entry is the largest m with
-            // u < cut[m], the geometric draw the paper shares across lanes.
+            // Threshold row for this rung: each entry is one more than the
+            // largest m with u < cut[m], the geometric draw the paper shares
+            // across lanes. Zero means that no cost passes, not even zero.
             for (int i = tid; i < MSA_ROW; i += blockDim.x) {
                 u64 u = xs64(rng);
                 int m = 0;
-                if (u < cut[1]) {
-                    m = 1;
-                    while (m < MSA_MAX_FIELD && u < cut[m + 1]) {
-                        ++m;
-                    }
+                while (m <= MSA_MAX_FIELD && u < cut[m]) {
+                    ++m;
                 }
                 row[i] = (unsigned char)m;
             }
@@ -640,8 +649,8 @@ __global__ void cuda_msa_self_feeding(
 #ifdef QUIP_MSA_LANE_I32
             const long long rung_beta = __ldg(&beta_fixed[(long long)slot_idx * num_betas + beta_idx]);
             const int rung_cut = __ldg(&delta_cut[(long long)slot_idx * num_betas + beta_idx]);
-            // Thresholds for g = 1..=g_lim, then a zero, which every cost
-            // past the cut reads. kt_last is zero when the rung gets no
+            // MSA_ZERO_ACCEPT for g = 0, thresholds for g = 1..=g_lim, then
+            // a zero, which every cost past the cut reads. kt_last is zero when the rung gets no
             // table: the range does not fit, or a threshold needs 17 bits.
             const int g_lim = min(fmax, rung_cut >> 1);
             const unsigned int kt_last =
@@ -651,7 +660,7 @@ __global__ void cuda_msa_self_feeding(
                 for (int g = tid; g <= g_lim + 1; g += blockDim.x) {
                     kt[g] = (g >= 1 && g <= g_lim)
                         ? (unsigned short)msa_threshold(2ll * g * rung_beta, neglog_table)
-                        : (unsigned short)0;
+                        : (unsigned short)(g == 0 ? MSA_ZERO_ACCEPT : 0);
                 }
             }
             __syncthreads();
@@ -800,10 +809,12 @@ __global__ void cuda_msa_self_feeding(
                         x[MSA_MAX_DEG] = (h != 0) ? ((h < 0) ? ~bi : bi) : 0ull;
                         d += (h != 0);
 
-                        // Metropolis: accept where L <= (d + M) / 2.
+                        // Metropolis: accept where L <= (d + M) / 2. M is -1
+                        // where the draw passes no cost, and the shift
+                        // rounds down, so a zero-cost lane then stays.
                         u64 planes[MSA_PLANES];
                         popcount21(x, planes);
-                        int m = row[(var + off) & MSA_ROW_MASK];
+                        int m = (int)row[(var + off) & MSA_ROW_MASK] - 1;
                         int limit = (d + m) >> 1;
                         u64 accept = (limit >= d) ? ~0ull : le_constant(planes, limit);
                         state[var * words + w] = bi ^ accept;

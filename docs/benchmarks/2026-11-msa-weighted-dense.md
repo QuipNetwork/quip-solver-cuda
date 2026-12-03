@@ -42,8 +42,10 @@ The fixed temperature is a beta of 0.05 for 512 sweeps. Both weighted lanes give
 | --- | ---: | ---: |
 | October page | 355.4 µs | not recorded here |
 | Base, measured again | 350.5 µs and 352.6 µs | −48,980.625 |
-| Branch, I32 lane | 119.1 µs | −48,961.375 |
+| Branch, I32 lane | 121.1 µs | −48,971.125 |
 | Branch, F32 lane | 138.5 µs | −48,986.125 |
+
+The F32 row is from before the change to flips that leave the energy unchanged.
 
 The I32 lane is slower on each dense model of the next table, and faster on this sparse cell. [Lane selection](#lane-selection) gives the cause.
 
@@ -115,6 +117,7 @@ These two times come from one test, which runs each size once after a warm-up.
 - Each lane of each replica word has its own draw. Each thread steps its own xoshiro128++ generator, seeded from the job seed. One draw word is two outputs of the generator. It gives the draws of four lanes on the I32 lane and of two lanes on the F32 lane.
   A seed repeats its reads on one build. The reads change with the block size and with the layout of a color class.
 - On the I32 lane, the Metropolis test reads a threshold table for the current rung where the rung has one. No branch depends on the lane. The F32 lane computes the exponential for each lane.
+- A flip that leaves the energy unchanged passes 15 times in 16. Before, each such flip passed, and a ring with no fields did not reach its ground state.
 - A thread sums the bond weights of its lanes in packed registers.
   The largest local field of the model sets the lane width: 8, 16, or 32 bits.
 - A small color class runs one thread for each lane. In a larger class, a thread owns 1, 2, 4, or 8 bytes of a word.

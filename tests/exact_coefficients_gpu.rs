@@ -690,3 +690,42 @@ fn msa_stream_serves_the_reads_a_model_holds_and_refuses_the_rest() {
     driver.join().expect("stream driver exits");
     assert_eq!(seen, jobs.len(), "every job must report");
 }
+
+/// The msa kernels update one colour class at a time. A class that always
+/// takes a zero-energy flip moves the walls of a zero-field ring in step, so
+/// the walls do not meet and less than half of the reads reach the ground state.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn msa_anneals_a_zero_field_ring_to_its_ground_state() {
+    let graph = IsingGraph::new(
+        vec![0.0; 12],
+        vec![-1.0; 12],
+        (0..12).map(|i| (i, (i + 1) % 12)).collect::<Vec<_>>(),
+    );
+    let ground = brute_force_min(&graph);
+    let dev = device(KernelKind::Msa);
+    let runs = [
+        (
+            "unit",
+            sample_ising(dev, &graph, &params(), KernelKind::Msa),
+        ),
+        (
+            "I32",
+            bench_one(dev, &graph, &params(), KernelKind::Msa, Some(MsaLane::I32)).map(|r| r.0),
+        ),
+        (
+            "F32",
+            bench_one(dev, &graph, &params(), KernelKind::Msa, Some(MsaLane::F32)).map(|r| r.0),
+        ),
+    ];
+    for (name, reads) in runs {
+        let reads = reads.expect("solves");
+        let at_ground = reads.iter().filter(|r| r.energy_milli == ground).count();
+        assert!(
+            at_ground * 4 >= reads.len() * 3,
+            "{name}: {at_ground} of {} reads reached the ground state {ground}",
+            reads.len()
+        );
+    }
+}
