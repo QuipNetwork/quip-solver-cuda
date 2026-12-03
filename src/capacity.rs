@@ -5,6 +5,7 @@
 //! Footprints bound session allocations before device buffers are built.
 
 use crate::coefficients::{CoefficientPath, CoefficientPlan};
+use crate::cuda_device::MsaLane;
 use crate::kernel::KernelKind;
 use thiserror::Error;
 
@@ -307,9 +308,9 @@ pub fn max_reads(kernel: KernelKind, limits: &DeviceLimits) -> usize {
 
 /// Device allocation estimate for MSA sessions at full width.
 ///
-/// CSR and colour tables, beta schedules and integer acceptance tables are
-/// session-wide. Each instance owns three coefficient/sample/energy slots,
-/// eight control words and its spin spill. Empty buffers get stand-ins like
+/// CSR and colour tables and the integer acceptance table are session-wide.
+/// Each instance owns three coefficient/sample/energy slots, each with its
+/// own beta ladder, eight control words and its spin spill. Empty buffers get stand-ins like
 /// `SelfFeedingSession::build`. Colour counts use the greedy degree-plus-one
 /// bound. A 32 MiB allowance covers CUDA pool growth and allocation overhead
 /// measured by the A4000 allocation test.
@@ -346,15 +347,13 @@ pub(crate) fn msa_footprint_with_shared_cap(
             Precision::Binary | Precision::Int8 => 1,
             Precision::Int32 | Precision::Float32 => 4,
         };
-        let mut shared_bytes = betas
-            .max(1)
-            .saturating_mul(4)
-            .saturating_add(8)
-            .saturating_add(POOL_ALLOWANCE_BYTES);
+        let mut shared_bytes = 8usize.saturating_add(POOL_ALLOWANCE_BYTES);
+        // Each slot has its own ladder: d_beta, and beta_fixed and delta_cut
+        // on the integer paths.
+        let mut rung_bytes = 4;
         if precision == Precision::Int8 || precision == Precision::Int32 {
-            shared_bytes = shared_bytes
-                .saturating_add(betas.max(1).saturating_mul(12))
-                .saturating_add(crate::accept_table::NEGLOG_LEN * 8);
+            shared_bytes = shared_bytes.saturating_add(crate::accept_table::NEGLOG_LEN * 8);
+            rung_bytes += 12;
         }
         let n = shape.nodes;
         let reads = reads.max(1);
@@ -368,6 +367,7 @@ pub(crate) fn msa_footprint_with_shared_cap(
             .saturating_add(reads.saturating_mul(n.div_ceil(8).max(1)).saturating_mul(3))
             .saturating_add(reads.saturating_mul(12))
             .saturating_add(32)
+            .saturating_add(betas.max(1).saturating_mul(rung_bytes).saturating_mul(3))
             .saturating_add(n.saturating_mul(words).max(1).saturating_mul(8))
             .saturating_add(
                 n.div_ceil(32)
@@ -392,17 +392,18 @@ pub(crate) fn msa_footprint_with_shared_cap(
         .saturating_add(colours.saturating_mul(2)) // starts and counts
         .saturating_add(n.max(1)) // colour nodes
         .saturating_mul(4)
-        .saturating_add(betas.saturating_mul(4)) // d_beta
         .saturating_add(POOL_ALLOWANCE_BYTES);
+    // Each slot has its own ladder: d_beta, and beta_fixed and delta_cut on
+    // the integer paths.
+    let mut rung_bytes = 4;
     let coefficient_bytes = match precision {
         Precision::Binary | Precision::Int8 => 1,
         Precision::Int32 | Precision::Float32 => 4,
     };
     match precision {
         Precision::Int8 | Precision::Int32 => {
-            shared = shared
-                .saturating_add(betas.saturating_mul(8 + 4)) // beta_fixed and delta_cut
-                .saturating_add(crate::accept_table::NEGLOG_LEN * 8);
+            shared = shared.saturating_add(crate::accept_table::NEGLOG_LEN * 8);
+            rung_bytes += 8 + 4;
         }
         Precision::Binary | Precision::Float32 => {}
     }
@@ -424,6 +425,7 @@ pub(crate) fn msa_footprint_with_shared_cap(
         .saturating_add(reads.saturating_mul(n.div_ceil(8).max(1)).saturating_mul(3))
         .saturating_add(reads.saturating_mul(4).saturating_mul(3)) // energies
         .saturating_add(8 * 4) // d_ctrl
+        .saturating_add(betas.saturating_mul(rung_bytes).saturating_mul(3))
         .saturating_add(spill);
     Footprint {
         shared_bytes: shared,
@@ -459,9 +461,10 @@ pub fn sa_footprint(
         Storage::Sparse => n.saturating_add(1).saturating_add(nnz).saturating_mul(4),
         Storage::Dense => 8, // Empty CSR arrays each retain one i32 stand-in.
     };
-    let mut shared = topology_bytes
-        .saturating_add(betas.max(1).saturating_mul(4))
-        .saturating_add(POOL_ALLOWANCE_BYTES);
+    let mut shared = topology_bytes.saturating_add(POOL_ALLOWANCE_BYTES);
+    // Each slot has its own ladder: d_beta, and beta_fixed and delta_cut on
+    // the integer paths.
+    let mut rung_bytes = 4;
     // Unit fields can add one to the degree. Above 62, reserve the i32
     // delta path even when every coupling is binary.
     let wide_binary = precision == Precision::Binary && shape.max_degree > 62;
@@ -471,9 +474,8 @@ pub fn sa_footprint(
         4
     };
     if precision == Precision::Int8 || precision == Precision::Int32 || wide_binary {
-        shared = shared
-            .saturating_add(betas.max(1).saturating_mul(12))
-            .saturating_add(crate::accept_table::NEGLOG_LEN * 8);
+        shared = shared.saturating_add(crate::accept_table::NEGLOG_LEN * 8);
+        rung_bytes += 12;
     }
     if storage == Storage::Sparse && n <= SA_DEFAULT_NODES {
         shared = shared.saturating_add(
@@ -494,6 +496,7 @@ pub fn sa_footprint(
                 .saturating_mul(3),
         )
         .saturating_add(SA_THREADS_PER_NONCE * 12 + 32)
+        .saturating_add(betas.max(1).saturating_mul(rung_bytes).saturating_mul(3))
         .saturating_add(
             n.max(1)
                 .saturating_mul(SA_THREADS_PER_NONCE)
@@ -577,7 +580,6 @@ pub(crate) fn gibbs_footprint_with_shared_cap(
     };
     let shared_bytes = csr_bytes
         .saturating_add(n.max(1).saturating_mul(4))
-        .saturating_add(betas.max(1).saturating_mul(4))
         .saturating_add(POOL_ALLOWANCE_BYTES);
     let reads = reads.max(1);
     let prefix = gibbs_shared_spins(
@@ -598,6 +600,7 @@ pub(crate) fn gibbs_footprint_with_shared_cap(
         .saturating_add(reads.saturating_mul(n.div_ceil(8).max(1)).saturating_mul(3))
         .saturating_add(reads.saturating_mul(12))
         .saturating_add(32)
+        .saturating_add(betas.max(1).saturating_mul(4 * 3)) // one ladder for each slot
         .saturating_add(colours.saturating_mul(8))
         .saturating_add(spill.max(1));
     Footprint {
@@ -643,6 +646,44 @@ pub const MSA_REPLICA_WORDS: usize = 2;
 
 /// Read cap for the msa kernel at [`MSA_REPLICA_WORDS`].
 pub const MSA_MAX_READS: usize = MSA_LANES * MSA_REPLICA_WORDS;
+
+/// Most replica words per spin one msa job runs on sparse storage. The kernel
+/// maps threads to a power of two of words, and 16 words are 1,024 reads.
+pub const MSA_SESSION_MAX_WORDS: usize = 16;
+
+/// Most reads one msa job gets: [`MSA_SESSION_MAX_WORDS`] words. A job runs
+/// the count it asks for in whole words, where the session footprint fits the
+/// device. Dense storage stays at [`msa_device_reads`].
+pub const MSA_JOB_MAX_READS: usize = MSA_LANES * MSA_SESSION_MAX_WORDS;
+
+/// 64-lane replica words per spin that hold `reads` reads: a power of two,
+/// which the kernel's thread-to-word mask requires.
+#[must_use]
+pub fn msa_words(reads: usize) -> usize {
+    reads
+        .max(1)
+        .div_ceil(MSA_LANES)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+}
+
+/// Lane arithmetic of a weighted msa session on sparse storage whose largest
+/// colour class has `largest_class` spins. F32 while every class fits the
+/// kernel's lane mode, one thread for each lane (`word_items * 64 <=
+/// blockDim.x` in `kernels/msa.cu`), and I32 once a thread tests several
+/// lanes: I32 takes four lanes from a draw word where F32 takes two. Measured
+/// on an RTX A4000, `docs/benchmarks/2026-11-msa-weighted-dense.md`.
+#[must_use]
+pub fn msa_weighted_lane(largest_class: usize, reads: usize) -> MsaLane {
+    let lanes = largest_class
+        .saturating_mul(msa_words(reads))
+        .saturating_mul(MSA_LANES);
+    if lanes <= MSA_THREADS_PER_NONCE as usize {
+        MsaLane::F32
+    } else {
+        MsaLane::I32
+    }
+}
 
 /// Threads per block the msa kernel launches. Measured faster than 512 and
 /// 1024 on an RTX 5090 (MR !26). `streaming::algo_limits` carries it to the
@@ -713,11 +754,7 @@ pub(crate) fn msa_spin_layout(
     dynamic_shared_bytes: usize,
     cap: Option<usize>,
 ) -> (usize, usize) {
-    let words = reads
-        .max(1)
-        .div_ceil(MSA_LANES)
-        .checked_next_power_of_two()
-        .unwrap_or(usize::MAX);
+    let words = msa_words(reads);
     let shared = nodes
         .min(msa_shared_spins(dynamic_shared_bytes, words))
         .min(cap.unwrap_or(usize::MAX));
@@ -1073,6 +1110,23 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_lane_is_f32_only_while_every_class_runs_one_thread_per_lane() {
+        // 256 threads hold four 64-lane words.
+        assert_eq!(msa_weighted_lane(1, 64), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(4, 64), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(5, 64), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(2, 128), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(3, 128), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(1, 256), MsaLane::F32);
+        assert_eq!(msa_weighted_lane(1, 1024), MsaLane::I32);
+        // A read count below one word still takes a whole word.
+        assert_eq!(msa_weighted_lane(4, 8), MsaLane::F32);
+        // 65 reads take two words.
+        assert_eq!(msa_weighted_lane(3, 65), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(0, 64), MsaLane::F32);
+    }
     use crate::coefficients::{CoefficientPath, CoefficientPlan};
     use crate::kernel::KernelKind;
 
@@ -1156,14 +1210,15 @@ mod tests {
         let limits = a4000_limits();
         let shape = Connectivity::Complete.shape(600);
         for (precision, per_instance) in [
-            (Precision::Binary, 1_147_305),
-            (Precision::Int8, 1_147_305),
-            (Precision::Int32, 4_392_705),
-            (Precision::Float32, 4_392_705),
+            // Each count ends with three ladders of 64 f32 beta values.
+            (Precision::Binary, 1_147_305 + 768),
+            (Precision::Int8, 1_147_305 + 768),
+            (Precision::Int32, 4_392_705 + 768),
+            (Precision::Float32, 4_392_705 + 768),
         ] {
             let footprint = gibbs_footprint(shape, precision, Storage::Dense, 256, 64, &limits);
             assert_eq!(footprint.instances, 12);
-            assert_eq!(footprint.shared_bytes, POOL_ALLOWANCE_BYTES + 2_664);
+            assert_eq!(footprint.shared_bytes, POOL_ALLOWANCE_BYTES + 2_408);
             assert_eq!(footprint.per_instance_bytes, per_instance);
             let spilled = gibbs_footprint_with_shared_cap(
                 shape,
@@ -1621,11 +1676,12 @@ mod tests {
             64,
             &a4000_limits(),
         );
-        // Pool allowance, two unused CSR stand-ins and 64 f32 beta values.
-        assert_eq!(footprint.shared_bytes, 264 + (32 << 20));
-        // Three i8 matrices and fields, three output slots, control,
-        // two spin words per node, and 128 transposed u32 words per 32 nodes.
-        assert_eq!(footprint.per_instance_bytes, 12_167_824);
+        // Pool allowance and two unused CSR stand-ins.
+        assert_eq!(footprint.shared_bytes, 8 + (32 << 20));
+        // Three i8 matrices and fields, three output slots, each with a
+        // ladder of 64 f32 beta values, control, two spin words per node, and
+        // 128 transposed u32 words per 32 nodes.
+        assert_eq!(footprint.per_instance_bytes, 12_167_824 + 3 * 64 * 4);
         assert_eq!(footprint.instances, 48);
     }
 
@@ -1678,9 +1734,11 @@ mod tests {
     #[test]
     fn dense_weighted_footprint_counts_session_allocations() {
         for (precision, shared, per_instance) in [
-            (Precision::Int8, 525_320, 12_167_824),
-            (Precision::Int32, 525_320, 48_185_824),
-            (Precision::Float32, 264, 48_185_824),
+            // Each of the three slots has 64 rungs: 16 bytes for a rung on the
+            // integer paths, 4 bytes on the real path.
+            (Precision::Int8, 524_296, 12_167_824 + 3 * 64 * 16),
+            (Precision::Int32, 524_296, 48_185_824 + 3 * 64 * 16),
+            (Precision::Float32, 8, 48_185_824 + 3 * 64 * 4),
         ] {
             let footprint = msa_footprint(
                 ModelShape {
@@ -1747,8 +1805,12 @@ mod tests {
                     betas + extra,
                     &limits,
                 );
-                assert_eq!(longer.total() - base.total(), extra * bytes_per_beta);
-                assert_eq!(longer.per_instance_bytes, base.per_instance_bytes);
+                // Three slots for each instance, each with its own ladder.
+                assert_eq!(
+                    longer.per_instance_bytes - base.per_instance_bytes,
+                    extra * bytes_per_beta * 3
+                );
+                assert_eq!(longer.shared_bytes, base.shared_bytes);
             }
         }
     }
@@ -1901,7 +1963,7 @@ mod tests {
     #[test]
     fn a4000_advertised_limits_match_the_documented_example() {
         let limits = a4000_limits();
-        assert_eq!(msa_max_nodes(&limits, 128), 3_987_504);
+        assert_eq!(msa_max_nodes(&limits, 128), 3_987_491);
         assert_eq!(msa_max_couplers(&limits, 128), 44_486_028);
     }
 
@@ -2086,10 +2148,5 @@ mod tests {
             MSA_DEFAULT_NODES
         );
         assert_eq!(advertised_nodes(KernelKind::Msa, usize::MAX, None), 0);
-    }
-
-    #[test]
-    fn msa_read_cap_is_two_words_of_lanes() {
-        assert_eq!(MSA_MAX_READS, 128);
     }
 }

@@ -16,12 +16,13 @@ use quip_solver_cuda::{
     cuda_gibbs_identity, cuda_msa_identity, cuda_sa_identity, IsingGraph, KernelKind,
 };
 
-/// Read cap advertised by the streaming driver (kernel block size for SA).
+/// Read cap advertised by the streaming driver: the kernel block size for SA
+/// and Gibbs, and 16 replica words of 64 reads for msa.
 #[test]
-fn max_reads_is_the_kernel_read_cap() {
+fn max_reads_is_the_most_any_job_gets() {
     assert_eq!(max_reads(KernelKind::Sa), 256);
     assert_eq!(max_reads(KernelKind::Gibbs), 256);
-    assert_eq!(max_reads(KernelKind::Msa), 128);
+    assert_eq!(max_reads(KernelKind::Msa), 1024);
 }
 
 /// Identity `max_nodes` must mirror whatever capacity the process resolved,
@@ -45,11 +46,12 @@ fn identities_report_the_resolved_capacity() {
     assert_eq!(cuda_gibbs_identity(32768, 1).max_nodes, 32768);
 }
 
-/// The msa identity pins reads at the kernel's cap; the two must not drift.
+/// The msa identity pins the reads of adapted jobs at two replica words. A job
+/// that states its own count can get more, up to `max_reads`.
 /// `min_reads == max_reads` is load-bearing: the adapt controller scales reads
 /// with difficulty whenever they differ, and msa wants a fixed count.
 #[test]
-fn msa_identity_reads_match_the_kernel_read_cap() {
+fn msa_identity_pins_reads_at_two_replica_words() {
     let msa = cuda_msa_identity(MSA_DEFAULT_NODES, 123_456);
     assert_eq!(algorithm_name(msa.algorithm), "msa");
     assert_eq!(msa.max_nodes, 5000);
@@ -58,7 +60,7 @@ fn msa_identity_reads_match_the_kernel_read_cap() {
         usize::try_from(msa.adapt.max_reads).expect("small"),
         MSA_MAX_READS
     );
-    assert_eq!(max_reads(KernelKind::Msa), msa.adapt.max_reads);
+    assert!(msa.adapt.max_reads <= max_reads(KernelKind::Msa));
 }
 
 #[test]

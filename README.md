@@ -26,7 +26,7 @@ lower architecture and loads through the driver's forward-compatible PTX JIT.
 block and spills the rest to a per-nonce buffer in device memory. Node and
 coupler limits come from device memory divided among instances,
 one per SM. With 15 GiB free, 48 SMs and 128 reads, the A4000 advertises
-3,987,504 uncoupled nodes. It also fits 44,486,028 dense couplers at 9,433 complete nodes.
+3,987,491 uncoupled nodes. It also fits 44,486,028 dense couplers at 9,433 complete nodes.
 These independent Binary limits use the default 64-beta schedule. A model near both limits can
 exceed memory. The miner checks each model before allocation, including its
 precision and schedule length. Shared memory sets how many spins stay on chip.
@@ -104,8 +104,12 @@ The local field bound is the largest of these sums.
   Models with `h` in {-1, 0, 1} and `J` in {-1, 1} use the unit-weight kernel.
   Other models use the weighted kernel at the model's GCD step.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
-  The default weighted lane is I32. F32 is also available.
-  See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md).
+  On sparse storage, the weighted kernel with whole-step coefficients gives each replica its own Metropolis draw.
+  It has an F32 lane and an I32 lane. The solver selects the lane from the color classes of the topology and the read count.
+  It selects F32 when the largest color class times the count of 64-read words is at most 4, and I32 for each larger model.
+  The integer accept decision of I32 is the same on every GPU model. The decision of F32 is not required to be.
+  A job gets the reads it asks for in whole 64-read words, up to 1,024. Dense storage stays at the default read count of the device.
+  See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md) and the [dense-model measurements](docs/benchmarks/2026-11-msa-weighted-dense.md).
 
 The unit mining paths pass the timing and energy checks against `main` at `8826ca3` on the RTX A4000.
 See the [base and branch comparison](docs/benchmarks/2026-10-exact-coefficients-corpus.md) for per-binary results and evidence.
@@ -154,6 +158,28 @@ reference device (64 MiB free, one SM). A session reports the limits of the
 device it opens. If the device does not open, `--check`, `--solve`, and a
 session exit 69. This includes a host with no visible GPU, and a host with the
 driver but no NVRTC.
+
+### Beta ladder
+
+This crate builds on release 0.0.18-rc2 of the solver contract and speaks protocol version 3.
+It refuses a coordinator that answers with version 2, so update the coordinator first.
+
+A version 3 coordinator can send a beta range and a schedule kind. The solver takes each value from the first source that has it:
+
+1. The job, for one model.
+2. `Configure`, for the session.
+3. The range that the solver derives from the coefficients of the model, and a geometric schedule.
+
+Each job of the SA, Gibbs, and MSA binaries runs its own ladder. Two jobs share a launch when these three are equal:
+
+- The edge list.
+- The sweeps, the sweeps for each beta, and the reads.
+- The coefficient path and step.
+
+Models with different weights derive different ranges, and one launch serves them.
+A job with a linear schedule and a job with a geometric schedule also share a launch.
+
+`--solve` reports the ladder that the kernel ran in `sampler.beta_ladder`.
 
 ## Multi-spin kernel (`quip-cuda-msa`)
 
@@ -237,8 +263,10 @@ sweep. The kernels accept a flat move (`ΔE = 0`) without a draw, so on a model
 with no linear field a sweep that visited every node the same way each time
 moved the domain walls of a chain in step, and a read kept the energy of its
 random start (QUI-1980). `quip-cuda-sa` draws the node from the thread's
-stream. The sparse `quip-cuda-msa` kernel takes it per replica word from the
-high half of the hash that already gives the sweep's row offset. The dense
+stream. The sparse `quip-cuda-msa` unit kernel takes it per replica word from
+the high half of the hash that already gives the sweep's row offset. The
+sparse weighted kernel with whole-step coefficients leaves no node out.
+It takes a flat move 15 times in 16. The dense
 kernel and the lease screen take one node for all replicas from the same kind
 of hash. A model of one node leaves none out. `tests/zero_field_gpu.rs` runs a
 zero-field ring and a zero-field Max-Cut lattice through `--solve` on both
@@ -456,6 +484,16 @@ on a CUDA host.
 
 ## Continuous integration
 
+A branch pipeline runs three jobs together:
+
+- `test` runs `fmt`, `clippy`, and the GPU suite on a GPU host. One `test` job runs at a time, because the capacity tests compare the free memory of the card before and after an allocation.
+- `arch-coverage` runs `tests/arch_coverage.rs` on a host with no GPU. The default branch always runs it. Another branch runs it when a kernel, `src/cuda_device.rs`, the test, a Cargo manifest, or the toolchain differs from the default branch.
+- `build-amd64` builds the binaries.
+
+A new commit on a branch cancels the pipeline of the commit before it. A pipeline of the default branch or of a tag always finishes.
+
+A tag pipeline runs no tests. The `tag-on-main` job fails a tag whose commit is not on the default branch, where the commit already passed the tests. Push a release tag after the pipeline of that commit passes.
+
 The jobs run on a toolchain image that `.gitlab/ci-toolchain.Dockerfile`
 defines. The image holds the CUDA 12.9.1 toolkit, the C build tools, and Rust
 1.97.1 with clippy and rustfmt. The jobs install nothing. `make ci-image` builds
@@ -477,13 +515,3 @@ change to `rust-toolchain.toml` needs the same version in the Dockerfile.
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE).
-A branch pipeline runs three jobs together:
-
-- `test` runs `fmt`, `clippy`, and the GPU suite on a GPU host. One `test` job runs at a time, because the capacity tests compare the free memory of the card before and after an allocation.
-- `arch-coverage` runs `tests/arch_coverage.rs` on a host with no GPU. The default branch always runs it. Another branch runs it when a kernel, `src/cuda_device.rs`, the test, a Cargo manifest, or the toolchain differs from the default branch.
-- `build-amd64` builds the binaries.
-
-A new commit on a branch cancels the pipeline of the commit before it. A pipeline of the default branch or of a tag always finishes.
-
-A tag pipeline runs no tests. The `tag-on-main` job fails a tag whose commit is not on the default branch, where the commit already passed the tests. Push a release tag after the pipeline of that commit passes.
-

@@ -434,7 +434,9 @@ mod tests {
             64,
             &limits,
         );
-        assert_eq!(integer.total() - float.total(), 525_056);
+        // The -ln(u) table, and 12 more bytes for a rung in each of the three
+        // slots of 48 instances.
+        assert_eq!(integer.total() - float.total(), 524_288 + 64 * 12 * 3 * 48);
         limits.free_bytes = (float.total() + 100).div_ceil(4) * 5;
         assert!(float.total() <= limits.usable_bytes());
         assert!(integer.total() > limits.usable_bytes());
