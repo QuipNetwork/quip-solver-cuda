@@ -16,11 +16,28 @@ variables:
   # build-toolchain-image job prints this line after a rebuild.
   TOOLCHAIN_IMAGE: registry.gitlab.com/quip.network/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
 
+# Pipelines run for branches and tags, as before. A new commit on a branch
+# cancels the pipeline of the commit before it. A pipeline of the default
+# branch or of a tag always finishes.
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG
+      auto_cancel:
+        on_new_commit: none
+    - if: $CI_COMMIT_BRANCH
+
 default:
   tags: [linux, amd64]
+  interruptible: true
+  timeout: 15m
 
+# A new branch starts from the cache of the default branch. Only the test job
+# saves the cache; the other jobs read it.
 cache:
   key: cargo-$CI_COMMIT_REF_SLUG
+  fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
   paths: [.cargo/, target/]
 
 # The cargo jobs run on the toolchain image (.gitlab/ci-toolchain.Dockerfile):
@@ -48,6 +65,7 @@ build-toolchain-image:
     name: ghcr.io/osscontainertools/kaniko:v1.29.1-debug@sha256:ebc38a988e5aa1aaea99240e931aeeeff9d8e6bb5a0bd0e00eaf79973bf0a773
     entrypoint: [""]
   cache: []
+  timeout: 1h
   rules:
     - if: $CI_COMMIT_BRANCH
       changes:
@@ -77,19 +95,74 @@ build-toolchain-image:
         --digest-file=/tmp/digest
     - echo "TOOLCHAIN_IMAGE=$CI_REGISTRY_IMAGE/ci-toolchain@$(cat /tmp/digest)"
 
-# The fast suite, on GPU hardware, on every pipeline. The `cuda` tag selects
-# the GPU hosts (lovelace, finney), whose docker runners expose the devices.
-# `--include-ignored` runs the GPU tests that are `#[ignore]`d for a plain
-# `cargo test`, the arch_coverage support contract (every SUPPORTED_ARCHS entry
-# NVRTC-compiles and ptxas-assembles), and the session conformance
-# gates. nvidia-smi fails the job at once if the runner gave it no GPU.
-# `make test-gpu` is the local equivalent.
+# A tag publishes the commit that the default branch already tested, so a tag
+# pipeline runs no test job. This job fails a tag on any other commit.
+tag-on-main:
+  extends: .toolchain
+  stage: test
+  needs: []
+  cache: []
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    - git fetch --quiet origin "$CI_DEFAULT_BRANCH"
+    - git merge-base --is-ancestor "$CI_COMMIT_SHA" FETCH_HEAD
+
+# The arch_coverage support contract: every SUPPORTED_ARCHS entry
+# NVRTC-compiles and ptxas-assembles. It needs the toolkit and no GPU, so it
+# runs beside the GPU suite. The default branch always runs it. A branch runs
+# it when a file that sets its result differs from the default branch.
+# `make test-archs` is the local equivalent.
+arch-coverage:
+  extends: .toolchain
+  stage: test
+  needs: []
+  cache:
+    key: cargo-$CI_COMMIT_REF_SLUG
+    fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
+    paths: [.cargo/, target/]
+    policy: pull
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH
+      changes:
+        compare_to: refs/heads/main
+        paths:
+          - kernels/**/*
+          - src/cuda_device.rs
+          - tests/arch_coverage.rs
+          - Cargo.toml
+          - Cargo.lock
+          - rust-toolchain.toml
+          - .gitlab/ci-toolchain.Dockerfile
+          - .gitlab-ci.yml
+  script:
+    - cargo test --release --test arch_coverage -- --include-ignored
+
+# The fast suite, on GPU hardware, on every branch pipeline. The `cuda` tag
+# selects the GPU hosts (lovelace, finney), whose docker runners expose the
+# devices. `--include-ignored` runs the GPU tests that are `#[ignore]`d for a
+# plain `cargo test` and the session conformance gates. nvidia-smi fails the
+# job at once if the runner gave it no GPU. `make test-gpu` is the local
+# equivalent.
+# The capacity tests compare the free memory of the card before and after an
+# allocation, so a second test job on the same card fails them. The resource
+# group runs one test job at a time.
 test:
   extends: .toolchain
   stage: test
   tags: [linux, amd64, cuda]
   timeout: 30m
+  resource_group: cuda-card
+  rules:
+    - if: $CI_COMMIT_BRANCH
   variables:
+    # The arch-coverage job runs the architecture matrix.
+    QUIP_SKIP_ARCH_COVERAGE: "1"
     # libtest's --ensure-time is unstable and requires RUSTC_BOOTSTRAP.
     RUSTC_BOOTSTRAP: "1"
     RUST_TEST_TIME_UNIT: "10000,30000"
@@ -107,8 +180,16 @@ test:
     paths: [dist/]
     expire_in: 1 week
 
+# The build shares no artifact with the test jobs, so it starts with them. On
+# a tag it waits for tag-on-main.
 build-amd64:
   extends: [.build, .toolchain]
+  needs: [{job: tag-on-main, optional: true}]
+  cache:
+    key: cargo-$CI_COMMIT_REF_SLUG
+    fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
+    paths: [.cargo/, target/]
+    policy: pull
   script:
     - |
       declared=$(cargo metadata --no-deps --format-version 1 | tr '{' '\n' \
@@ -128,7 +209,9 @@ build-amd64:
 # a Release linking them as downloadable assets.
 upload:
   stage: release
-  image: curlimages/curl:latest
+  image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+  interruptible: false
+  needs: [build-amd64]
   rules:
     - if: $CI_COMMIT_TAG
   script:
@@ -141,7 +224,8 @@ upload:
 
 release:
   stage: release
-  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0@sha256:3f52d526f48e8d10625c722fa6d6423ee82aadeae1b1aa91f07b62551d96dacf
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG
   needs: [{job: dependency-gate, optional: true}, upload]

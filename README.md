@@ -477,3 +477,13 @@ change to `rust-toolchain.toml` needs the same version in the Dockerfile.
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE).
+A branch pipeline runs three jobs together:
+
+- `test` runs `fmt`, `clippy`, and the GPU suite on a GPU host. One `test` job runs at a time, because the capacity tests compare the free memory of the card before and after an allocation.
+- `arch-coverage` runs `tests/arch_coverage.rs` on a host with no GPU. The default branch always runs it. Another branch runs it when a kernel, `src/cuda_device.rs`, the test, a Cargo manifest, or the toolchain differs from the default branch.
+- `build-amd64` builds the binaries.
+
+A new commit on a branch cancels the pipeline of the commit before it. A pipeline of the default branch or of a tag always finishes.
+
+A tag pipeline runs no tests. The `tag-on-main` job fails a tag whose commit is not on the default branch, where the commit already passed the tests. Push a release tag after the pipeline of that commit passes.
+
