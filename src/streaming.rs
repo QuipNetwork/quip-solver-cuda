@@ -505,6 +505,9 @@ struct MsaState {
     d_spill: CudaSlice<u64>,
     /// Spins held in shared memory (`k_shared` in the kernel).
     shared_spins: i32,
+    /// True when the topology has any spin with degree > `MSA_MAX_DEGREE` (62),
+    /// selecting `cuda_msa_wide_self_feeding` on the unit path.
+    use_wide: bool,
 }
 
 /// Spin layout of an msa session: replica words per spin, and how many spins
@@ -897,10 +900,10 @@ fn build_msa_state(
     num_nonces: usize,
 ) -> Result<MsaState, SampleError> {
     let max_deg = topology.max_degree();
-    if max_deg > capacity::MSA_MAX_DEGREE {
+    if max_deg > capacity::MSA_UNIT_MAX_DEGREE {
         return Err(SampleError::Unsupported(format!(
             "msa: topology max degree {max_deg} exceeds the kernel's {}-neighbour budget",
-            capacity::MSA_MAX_DEGREE
+            capacity::MSA_UNIT_MAX_DEGREE
         )));
     }
     let layout = msa_layout(device, topology.n, reads_per_nonce);
@@ -947,6 +950,7 @@ fn build_msa_state(
         shared_bytes,
         d_spill: stream.alloc_zeros::<u64>(spill_words.max(1))?,
         shared_spins: to_kernel_i32("shared_spins", layout.shared_spins)?,
+        use_wide: max_deg > capacity::MSA_MAX_DEGREE,
     })
 }
 
@@ -1629,6 +1633,7 @@ impl<'a> SelfFeedingSession<'a> {
             words,
             d_spill,
             shared_spins,
+            use_wide,
             ..
         } = msa;
         let SlotCoefficients::Int8 { d_j, d_h, .. } = &self.coefs else {
@@ -1637,7 +1642,12 @@ impl<'a> SelfFeedingSession<'a> {
             ));
         };
         let dims = &self.dims;
-        let mut b = self.stream_compute.launch_builder(&self.device.msa);
+        let function = if *use_wide {
+            &self.device.msa_wide
+        } else {
+            &self.device.msa
+        };
+        let mut b = self.stream_compute.launch_builder(function);
         b.arg(&self.d_row_ptr);
         b.arg(&self.d_col_ind);
         b.arg(d_color_starts);

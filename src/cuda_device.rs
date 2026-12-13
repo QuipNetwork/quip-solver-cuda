@@ -556,6 +556,9 @@ pub struct CudaDevice {
     /// `cuda_msa_self_feeding` — persistent kernel, 1 block (1 SM) per
     /// nonce, 64 reads per replica word.
     pub(crate) msa: CudaFunction,
+    /// `cuda_msa_wide_self_feeding` — unit MSA variant with 25-plane counting
+    /// for topologies with max degree above 62.
+    pub(crate) msa_wide: CudaFunction,
     pub(crate) msa_dense: CudaFunction,
     pub(crate) last_storage: std::sync::Mutex<Option<capacity::Storage>>,
     /// Weighted storage/lane variants, available only on MSA opens.
@@ -741,7 +744,9 @@ impl CudaDevice {
         let sa = sa_mod.load_function("cuda_sa_self_feeding")?;
         let sa_wide = sa_wide_mod.load_function("cuda_sa_self_feeding")?;
         let msa = msa_mod.load_function("cuda_msa_self_feeding")?;
+        let msa_wide = msa_mod.load_function("cuda_msa_wide_self_feeding")?;
         let msa_dense = msa_mod.load_function("cuda_msa_dense_self_feeding")?;
+        configure_msa_shared_memory(&msa_wide, shared_per_block_optin)?;
         configure_msa_shared_memory(&msa_dense, shared_per_block_optin)?;
         let gibbs = gibbs_mod.load_function("cuda_gibbs_self_feeding")?;
         prefer_gibbs_l1(&gibbs)?;
@@ -786,6 +791,7 @@ impl CudaDevice {
             gibbs_force_spill: false,
             gibbs_metropolis: false,
             msa,
+            msa_wide,
             msa_dense,
             last_storage: std::sync::Mutex::new(None),
             msa_weighted,

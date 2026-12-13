@@ -690,11 +690,14 @@ pub fn msa_weighted_lane(largest_class: usize, reads: usize) -> MsaLane {
 /// launch as the block size.
 pub const MSA_THREADS_PER_NONCE: u32 = 256;
 
-/// Neighbours per spin the msa kernel counts (`MSA_MAX_DEG` in
-/// `kernels/msa.cu`), 20 per pass. With the field bond the count reaches 63,
-/// the most the kernel's six bit planes hold, and the same ceiling as
-/// `quip-cpu-msa`. Denser topologies use dense storage.
+/// Neighbours per spin the msa fast 6-plane path counts (`MSA_MAX_DEG` in
+/// `kernels/msa.cu`), 20 per pass. Spins above this use the wide 25-plane path
+/// up to [`MSA_UNIT_MAX_DEGREE`].
 pub const MSA_MAX_DEGREE: usize = 62;
+
+/// Most neighbours per spin the sparse Binary MSA wide counter handles
+/// (`2^24 - 2`, matching the weighted kernel's `2^24 - 1` local-field ceiling).
+pub const MSA_UNIT_MAX_DEGREE: usize = (1 << 24) - 2;
 
 /// Static `__shared__` members of the msa kernel: `s_active_slot` and
 /// `s_abort`, one `int` each (8 bytes of variables). The compiled function

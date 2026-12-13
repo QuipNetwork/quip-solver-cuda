@@ -474,3 +474,195 @@ fn screen_ring_matches_boltzmann_at_fixed_beta() {
         "screen reads of a nonce merge: dispersion {dispersion:.3}"
     );
 }
+
+/// Star graph of `leaves` leaves around hub `hub_offset` with hub field `h0`
+/// and uniform coupling `j`.
+fn append_star(
+    h: &mut Vec<f64>,
+    j: &mut Vec<f64>,
+    edges: &mut Vec<(usize, usize)>,
+    leaves: usize,
+    h0: f64,
+    coupling: f64,
+) -> usize {
+    let hub = h.len();
+    h.push(h0);
+    for _ in 0..leaves {
+        let leaf = h.len();
+        h.push(0.0);
+        edges.push((hub, leaf));
+        j.push(coupling);
+    }
+    hub
+}
+
+/// Wide-degree Binary sparse MSA (`deg > 62`) on a star S_65, a mixed-degree
+/// color class (S_65 + S_4 sharing color 0), and extreme betas (0.0 and 100.0).
+///
+/// For a star with hub field h0 and uniform couplings J, the partition function
+/// factorizes analytically:
+///   Z = 2 cosh(beta * h0) * (2 cosh(beta * J))^d
+/// so P(s_hub = -1) = 1 / (1 + exp(-2 * beta * h0)) and each leaf independently
+/// satisfies its bond with P(s_leaf = -s_hub) = 1 / (1 + exp(-2 * beta * J)).
+///
+/// MANDATORY: see the module comment.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn msa_unit_wide_star_matches_boltzmann_at_fixed_beta() {
+    const SEEDS: u64 = 8;
+    const NUM_READS: usize = 128;
+    const BETA: f64 = 0.12;
+    const LEAVES: usize = 65;
+
+    // 1. Pure wide star S_65 forced onto sparse storage.
+    let mut h = Vec::new();
+    let mut j = Vec::new();
+    let mut edges = Vec::new();
+    let hub = append_star(&mut h, &mut j, &mut edges, LEAVES, 1.0, 1.0);
+    let star65 = IsingGraph::new(h, j, edges);
+
+    let p_exact = 1.0 / (1.0 + (-2.0 * BETA).exp());
+    let mut hub_neg = 0usize;
+    let mut sat_bonds = 0usize;
+    let mut worst_hub_seed = 0.0f64;
+    let mut worst_sat_seed = 0.0f64;
+
+    for seed in 0..SEEDS {
+        let params = SampleParams {
+            num_reads: NUM_READS,
+            num_sweeps: 256,
+            sweeps_per_beta: 4,
+            beta_range: Some((BETA, BETA)),
+            seed,
+            ..SampleParams::default()
+        };
+        let reads = spins(KernelKind::Msa, &star65, &params, Storage::Sparse);
+        assert_eq!(reads.len(), NUM_READS);
+        let distinct = reads.iter().collect::<HashSet<_>>().len();
+        assert_eq!(
+            distinct, NUM_READS,
+            "S_65 sparse wide seed {seed}: reads merged ({distinct}/{NUM_READS})"
+        );
+        let seed_hub_neg = reads.iter().filter(|s| s[hub] == -1).count();
+        let seed_sat: usize = reads
+            .iter()
+            .map(|s| (1..=LEAVES).filter(|&i| s[i] == -s[hub]).count())
+            .sum();
+        hub_neg += seed_hub_neg;
+        sat_bonds += seed_sat;
+        worst_hub_seed = worst_hub_seed.max((seed_hub_neg as f64 / NUM_READS as f64 - p_exact).abs());
+        worst_sat_seed =
+            worst_sat_seed.max((seed_sat as f64 / (NUM_READS * LEAVES) as f64 - p_exact).abs());
+    }
+
+    let total_reads = (NUM_READS as f64) * (SEEDS as f64);
+    let total_bonds = total_reads * (LEAVES as f64);
+    let hub_share = hub_neg as f64 / total_reads;
+    let sat_share = sat_bonds as f64 / total_bonds;
+    let hub_tol = 4.0 * (p_exact * (1.0 - p_exact) / total_reads).sqrt();
+    let hub_seed_tol = 6.0 * (p_exact * (1.0 - p_exact) / NUM_READS as f64).sqrt();
+    let sat_tol = 4.0 * (p_exact * (1.0 - p_exact) / total_bonds).sqrt();
+    let sat_seed_tol = 6.0 * (p_exact * (1.0 - p_exact) / (NUM_READS * LEAVES) as f64).sqrt();
+    eprintln!(
+        "msa unit wide S_65: hub_neg {hub_share:.4} (exact {p_exact:.4}, tol {hub_tol:.4}, worst_seed {worst_hub_seed:.4} / {hub_seed_tol:.4}), sat {sat_share:.4} (tol {sat_tol:.4}, worst_seed {worst_sat_seed:.4} / {sat_seed_tol:.4})"
+    );
+    assert!(
+        (hub_share - p_exact).abs() < hub_tol && worst_hub_seed < hub_seed_tol,
+        "S_65 hub marginal mismatch: share {hub_share:.4}, worst seed {worst_hub_seed:.4}, exact {p_exact:.4}"
+    );
+    assert!(
+        (sat_share - p_exact).abs() < sat_tol && worst_sat_seed < sat_seed_tol,
+        "S_65 bond satisfaction mismatch: share {sat_share:.4}, worst seed {worst_sat_seed:.4}, exact {p_exact:.4}"
+    );
+
+    // 2. Mixed-degree color class: S_65 (deg 65) + S_4 (deg 4) share color 0 in one warp.
+    let mut mh = Vec::new();
+    let mut mj = Vec::new();
+    let mut medges = Vec::new();
+    let hub65 = append_star(&mut mh, &mut mj, &mut medges, LEAVES, 1.0, 1.0);
+    let hub4 = append_star(&mut mh, &mut mj, &mut medges, 4, 1.0, 1.0);
+    let mixed = IsingGraph::new(mh, mj, medges);
+    let mut mixed_sat65 = 0usize;
+    let mut mixed_sat4 = 0usize;
+    for seed in 0..4u64 {
+        let params = SampleParams {
+            num_reads: NUM_READS,
+            num_sweeps: 256,
+            sweeps_per_beta: 4,
+            beta_range: Some((BETA, BETA)),
+            seed: 100 + seed,
+            ..SampleParams::default()
+        };
+        let reads = spins(KernelKind::Msa, &mixed, &params, Storage::Sparse);
+        assert_eq!(reads.iter().collect::<HashSet<_>>().len(), NUM_READS);
+        for s in &reads {
+            mixed_sat65 += (1..=LEAVES).filter(|&i| s[hub65 + i] == -s[hub65]).count();
+            mixed_sat4 += (1..=4).filter(|&i| s[hub4 + i] == -s[hub4]).count();
+        }
+    }
+    let m65_share = mixed_sat65 as f64 / (4 * NUM_READS * LEAVES) as f64;
+    let m4_share = mixed_sat4 as f64 / (4 * NUM_READS * 4) as f64;
+    let m65_tol = 5.0 * (p_exact * (1.0 - p_exact) / (4 * NUM_READS * LEAVES) as f64).sqrt();
+    let m4_tol = 5.0 * (p_exact * (1.0 - p_exact) / (4 * NUM_READS * 4) as f64).sqrt();
+    assert!(
+        (m65_share - p_exact).abs() < m65_tol && (m4_share - p_exact).abs() < m4_tol,
+        "mixed-degree warp mismatch: deg65 {m65_share:.4} (tol {m65_tol:.4}), deg4 {m4_share:.4} (tol {m4_tol:.4}), exact {p_exact:.4}"
+    );
+
+    // 3. Extreme betas: beta = 0.0 (uniform, no fixed-point overflow) and beta = 100.0 (frozen cold).
+    let hot_zero = SampleParams {
+        num_reads: NUM_READS,
+        num_sweeps: 64,
+        sweeps_per_beta: 4,
+        beta_range: Some((0.0, 0.0)),
+        seed: 77,
+        ..SampleParams::default()
+    };
+    let reads_zero = spins(KernelKind::Msa, &star65, &hot_zero, Storage::Sparse);
+    assert_eq!(reads_zero.iter().collect::<HashSet<_>>().len(), NUM_READS);
+    let zero_sat: usize = reads_zero
+        .iter()
+        .map(|s| (1..=LEAVES).filter(|&i| s[i] == -s[hub]).count())
+        .sum();
+    let zero_share = zero_sat as f64 / (NUM_READS * LEAVES) as f64;
+    let zero_tol = 5.0 * (0.25 / (NUM_READS * LEAVES) as f64).sqrt();
+    assert!(
+        (zero_share - 0.5).abs() < zero_tol,
+        "beta=0.0 S_65 bond share {zero_share:.4} outside 0.5 +/- {zero_tol:.4}"
+    );
+
+    let cold = SampleParams {
+        num_reads: NUM_READS,
+        num_sweeps: 64,
+        sweeps_per_beta: 4,
+        beta_range: Some((100.0, 100.0)),
+        seed: 78,
+        ..SampleParams::default()
+    };
+    let reads_cold = spins(KernelKind::Msa, &star65, &cold, Storage::Sparse);
+    assert_eq!(reads_cold.len(), NUM_READS);
+    for s in &reads_cold {
+        let e = energy_milli(s, &star65.h, &star65.j, &star65.edges);
+        assert!(
+            e == -66_000 || e == -64_000,
+            "beta=100.0 S_65 leaf failed to align: energy {e}"
+        );
+    }
+
+    let anneal = SampleParams {
+        num_reads: NUM_READS,
+        num_sweeps: 256,
+        sweeps_per_beta: 4,
+        beta_range: Some((0.05, 2.0)),
+        seed: 79,
+        ..SampleParams::default()
+    };
+    let reads_anneal = spins(KernelKind::Msa, &star65, &anneal, Storage::Sparse);
+    let best_e = reads_anneal
+        .iter()
+        .map(|s| energy_milli(s, &star65.h, &star65.j, &star65.edges))
+        .min()
+        .unwrap();
+    assert_eq!(best_e, -66_000, "S_65 anneal did not reach ground state");
+}
