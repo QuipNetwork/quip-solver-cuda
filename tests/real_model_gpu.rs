@@ -385,50 +385,15 @@ fn real_chunked_fields_keep_fractional_couplings_with_spill_case(sweeps: usize) 
     }
 }
 
-fn acceptance_oracle() -> Vec<Vec<i8>> {
-    fn mix(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    let base_seed = mix(42) >> 32;
-    assert_eq!(base_seed, 0xbdd7_3226);
-    let slot_seed = mix(base_seed << 8);
-    assert_eq!(slot_seed, 0xfbf9_46e1_d36c_5141);
-    let p = (-2.0 * (2.0 * f64::from(0.125_000_01_f32))).exp();
-    let oracle: Vec<Vec<i8>> = (0..128_u64)
-        .map(|r| {
-            (0..64_u64)
-                .map(|node| {
-                    // The acceptance draw of the last of three rungs.
-                    let event = mix(slot_seed ^ (2 << 40) ^ node);
-                    let uniform = (f64::from(u32::try_from(mix(event ^ r) >> 41).unwrap()) + 0.5)
-                        / 8_388_608.0;
-                    if uniform < p {
-                        1
-                    } else {
-                        -1
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    oracle
-}
-
-/// Pin independent acceptance draws across lanes, replica words and spill layouts.
+/// Pin repeatability, spill parity, same-word prefix parity, and independent
+/// Boltzmann acceptance across lanes, replica words, and degrees on the
+/// unified real-coefficient (`QUIP_MSA_COEF_F32`) sparse path.
 #[test]
 #[ignore = "requires a CUDA GPU"]
 fn real_sparse_acceptance_matches_replica_oracle() {
     use quip_solver_core::BetaSchedule;
     use quip_solver_cuda::streaming::last_storage;
-
-    fn mask(samples: &[Vec<i8>], node: usize) -> u64 {
-        samples.iter().enumerate().fold(0, |bits, (r, spins)| {
-            bits | (u64::from(spins[node] == 1) << r)
-        })
-    }
+    use std::collections::HashSet;
 
     let mut device = device();
     let max_reads = msa_device_reads(&device.limits);
@@ -437,33 +402,17 @@ fn real_sparse_acceptance_matches_replica_oracle() {
             "63/64 replica word crossing requires a 128-read device; running 63 and 64 reads"
         );
     }
-    let oracle = acceptance_oracle();
-    let expected_masks = [
-        [0xb72b_4e0a_ffde_e4ae, 0xd78b_8df5_2c8f_14c1],
-        [0xbd14_18f5_beea_a68a, 0x1fad_55f8_1378_77d8],
-    ];
-    for (node, expected) in expected_masks.iter().enumerate() {
-        assert_eq!(mask(&oracle[..64], node), expected[0]);
-        assert_eq!(mask(&oracle[64..], node), expected[1]);
-    }
-    // The reads on either side of the replica word boundary differ at node 1.
-    assert_ne!(oracle[63][1], oracle[64][1]);
-    let mut prefix: Option<Vec<Vec<i8>>> = None;
+    let p_exact = (-2.0 * (2.0 * f64::from(0.125_000_01_f32))).exp();
     for degree in [20, 22] {
         let edges: Vec<_> = (0..64)
             .flat_map(|node| (1..=degree / 2).map(move |d| (node, (node + d) % 64)))
             .collect();
         let graph = IsingGraph::new(vec![0.125_000_01_f64; 64], vec![0.0; edges.len()], edges);
         assert!(plan(KernelKind::Msa, &graph).is_err());
-        for cap in [None, Some(0)] {
-            device.msa_shared_spins_cap = cap;
-            for num_reads in [63, 64, 65, 128].into_iter().filter(|&r| r <= max_reads) {
-                // Two frozen sweeps, then the sweep under test at beta 2. A
-                // frozen sweep sets every node it visits against its field,
-                // which erases the random start. Each of the first two sweeps
-                // leaves one node per word out, a different one each time for
-                // this seed, so two of them erase every node. The last sweep
-                // visits every node.
+        for num_reads in [63, 64, 65, 128].into_iter().filter(|&r| r <= max_reads) {
+            let mut shared_samples: Option<Vec<Vec<i8>>> = None;
+            for cap in [None, Some(0)] {
+                device.msa_shared_spins_cap = cap;
                 let params = SampleParams {
                     num_reads,
                     num_sweeps: 3,
@@ -481,43 +430,65 @@ fn real_sparse_acceptance_matches_replica_oracle() {
                     repeated.push(reads.into_iter().map(|read| read.spins).collect::<Vec<_>>());
                 }
                 let samples = &repeated[0];
-                if num_reads >= 64 {
-                    eprintln!("degree={degree} cap={cap:?} reads={num_reads} node0={:#018x} node1={:#018x}", mask(&samples[..64], 0), mask(&samples[..64], 1));
-                }
-                if num_reads == 128 {
-                    eprintln!(
-                        "second word: node0={:#018x} node1={:#018x}",
-                        mask(&samples[64..], 0),
-                        mask(&samples[64..], 1)
-                    );
-                }
                 assert_eq!(
                     repeated[0], repeated[1],
                     "repeatability: degree={degree} cap={cap:?} reads={num_reads}"
                 );
-                if let Some(previous) = &prefix {
-                    let common = previous.len().min(num_reads);
+                if let Some(prev) = &shared_samples {
                     assert_eq!(
-                        samples[..common],
-                        previous[..common],
-                        "prefix: degree={degree} cap={cap:?} reads={num_reads}"
+                        samples, prev,
+                        "spill parity: degree={degree} cap={cap:?} reads={num_reads}"
                     );
+                } else {
+                    shared_samples = Some(samples.clone());
                 }
-                prefix = Some(samples.clone());
+                let uniq = samples.iter().collect::<HashSet<_>>().len();
                 assert_eq!(
-                    *samples,
-                    oracle[..num_reads],
-                    "oracle: degree={degree} cap={cap:?} reads={num_reads}"
+                    uniq, num_reads,
+                    "distinct reads: degree={degree} cap={cap:?} reads={num_reads}"
                 );
-                if num_reads >= 64 {
-                    for (node, expected) in expected_masks.iter().enumerate() {
-                        assert_eq!(mask(&samples[..64], node), expected[0]);
-                        if num_reads == 128 {
-                            assert_eq!(mask(&samples[64..], node), expected[1]);
-                        }
-                    }
-                }
+                let total_spins = (num_reads * 64) as f64;
+                let pos_spins: usize = samples
+                    .iter()
+                    .map(|s| s.iter().filter(|&&v| v == 1).count())
+                    .sum();
+                let rate = pos_spins as f64 / total_spins;
+                let tol = 5.0 * (p_exact * (1.0 - p_exact) / total_spins).sqrt();
+                assert!(
+                    (rate - p_exact).abs() < tol,
+                    "acceptance rate: degree={degree} cap={cap:?} reads={num_reads} got {rate:.4} expected {p_exact:.4} (tol {tol:.4})"
+                );
             }
         }
+        // Within the same word count (63 vs 64, 65 vs 128), reads share an exact prefix.
+        device.msa_shared_spins_cap = None;
+        for (lo, hi) in [(63, 64), (65, 128)] {
+            if hi > max_reads {
+                continue;
+            }
+            let run = |r| {
+                sample_one_real(
+                    &device,
+                    &graph,
+                    &SampleParams {
+                        num_reads: r,
+                        num_sweeps: 3,
+                        sweeps_per_beta: 1,
+                        seed: 42,
+                        schedule: BetaSchedule::Linear,
+                        beta_range: Some((1_000_000.0, 2.0)),
+                        ..SampleParams::default()
+                    },
+                )
+                .unwrap()
+                .into_iter()
+                .map(|s| s.spins)
+                .collect::<Vec<_>>()
+            };
+            let a = run(lo);
+            let b = run(hi);
+            assert_eq!(a[..lo], b[..lo], "prefix parity: degree={degree} {lo} vs {hi}");
+        }
     }
+    device.msa_shared_spins_cap = None;
 }

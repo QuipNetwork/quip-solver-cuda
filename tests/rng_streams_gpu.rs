@@ -666,3 +666,189 @@ fn msa_unit_wide_star_matches_boltzmann_at_fixed_beta() {
         .unwrap();
     assert_eq!(best_e, -66_000, "S_65 anneal did not reach ground state");
 }
+
+fn real_energy(spins: &[i8], graph: &IsingGraph) -> f64 {
+    let linear: f64 = spins
+        .iter()
+        .zip(&graph.h)
+        .map(|(&s, &h)| f64::from(s) * h)
+        .sum();
+    let quad: f64 = graph
+        .edges
+        .iter()
+        .zip(&graph.j)
+        .map(|(&(u, v), &j)| f64::from(spins[u]) * f64::from(spins[v]) * j)
+        .sum();
+    linear + quad
+}
+
+/// Real-coefficient (`QUIP_MSA_COEF_F32`) sparse MSA in lane mode (small color
+/// class), byte mode past degree 20 (16 copies of S_24), and zero-field ring
+/// relaxation (`MSA_ZERO_ACCEPT` on `de == 0.0f`).
+///
+/// MANDATORY: see the module comment.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
+    const SEEDS: u64 = 8;
+
+    // 1. Lane mode: K_4 with irrational coefficients (class size 1, 64 reads).
+    let k4 = IsingGraph::new(
+        vec![FRAC_1_SQRT_2, 0.0, -0.314_159_26, 0.0],
+        vec![
+            0.618_034_1,
+            SQRT_2,
+            -0.414_213_56,
+            0.271_828_18,
+            -0.577_215_66,
+            0.693_147_18,
+        ],
+        vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+    );
+    assert!(plan(KernelKind::Msa, &k4).is_err(), "k4 must use real f32");
+    let beta_k4 = 0.5;
+    let energies: Vec<f64> = (0u32..16)
+        .map(|bits| {
+            let s: Vec<i8> = (0..4)
+                .map(|i| if (bits >> i) & 1 == 1 { 1 } else { -1 })
+                .collect();
+            real_energy(&s, &k4)
+        })
+        .collect();
+    let ground_e = energies.iter().copied().fold(f64::INFINITY, f64::min);
+    let z: f64 = energies
+        .iter()
+        .map(|&e| (-beta_k4 * (e - ground_e)).exp())
+        .sum();
+    let at_ground = energies
+        .iter()
+        .filter(|&&e| (e - ground_e).abs() < 1e-9)
+        .count() as f64;
+    let p_k4 = at_ground / z;
+    assert!((0.05..0.95).contains(&p_k4), "k4 ground share {p_k4}");
+    let mut k4_hits = 0usize;
+    let mut k4_worst = 0.0f64;
+    for seed in 0..SEEDS {
+        let params = SampleParams {
+            num_reads: 64,
+            num_sweeps: 256,
+            sweeps_per_beta: 4,
+            beta_range: Some((beta_k4, beta_k4)),
+            seed,
+            ..SampleParams::default()
+        };
+        let reads = spins(KernelKind::Msa, &k4, &params, Storage::Sparse);
+        assert!(reads.iter().collect::<HashSet<_>>().len() >= 8);
+        let hits = reads
+            .iter()
+            .filter(|s| (real_energy(s, &k4) - ground_e).abs() < 1e-4)
+            .count();
+        k4_hits += hits;
+        k4_worst = k4_worst.max((hits as f64 / 64.0 - p_k4).abs());
+    }
+    let k4_total = (64 * SEEDS) as f64;
+    let k4_share = k4_hits as f64 / k4_total;
+    let k4_tol = 4.0 * (p_k4 * (1.0 - p_k4) / k4_total).sqrt();
+    let k4_seed_tol = 6.0 * (p_k4 * (1.0 - p_k4) / 64.0).sqrt();
+    eprintln!(
+        "msa real sparse K_4 lane mode: share {k4_share:.4} (exact {p_k4:.4}, tol {k4_tol:.4}, worst {k4_worst:.4} / {k4_seed_tol:.4})"
+    );
+    assert!(
+        (k4_share - p_k4).abs() < k4_tol && k4_worst < k4_seed_tol,
+        "real sparse lane mode mismatch: share {k4_share:.4}, worst {k4_worst:.4}, exact {p_k4:.4}"
+    );
+
+    // 2. Byte mode (deg > 20): 16 disjoint copies of S_24 with real weights.
+    const COPIES: usize = 16;
+    const LEAVES: usize = 24;
+    const READS: usize = 128;
+    const BETA_STAR: f64 = 0.20;
+    let mut h = Vec::new();
+    let mut j = Vec::new();
+    let mut edges = Vec::new();
+    let mut hubs = Vec::new();
+    for _ in 0..COPIES {
+        hubs.push(append_star(
+            &mut h,
+            &mut j,
+            &mut edges,
+            LEAVES,
+            FRAC_1_SQRT_2,
+            FRAC_1_SQRT_2,
+        ));
+    }
+    let stars = IsingGraph::new(h, j, edges);
+    assert!(plan(KernelKind::Msa, &stars).is_err(), "stars must use real f32");
+    let p_exact = 1.0 / (1.0 + (-2.0 * BETA_STAR * FRAC_1_SQRT_2).exp());
+    let mut hub_neg = 0usize;
+    let mut sat_bonds = 0usize;
+    let mut worst_sat_seed = 0.0f64;
+    for seed in 0..SEEDS {
+        let params = SampleParams {
+            num_reads: READS,
+            num_sweeps: 256,
+            sweeps_per_beta: 4,
+            beta_range: Some((BETA_STAR, BETA_STAR)),
+            seed: 200 + seed,
+            ..SampleParams::default()
+        };
+        let reads = spins(KernelKind::Msa, &stars, &params, Storage::Sparse);
+        assert_eq!(reads.iter().collect::<HashSet<_>>().len(), READS);
+        let mut seed_sat = 0usize;
+        for s in &reads {
+            for &hub in &hubs {
+                if s[hub] == -1 {
+                    hub_neg += 1;
+                }
+                seed_sat += (1..=LEAVES).filter(|&i| s[hub + i] == -s[hub]).count();
+            }
+        }
+        sat_bonds += seed_sat;
+        worst_sat_seed = worst_sat_seed
+            .max((seed_sat as f64 / (READS * COPIES * LEAVES) as f64 - p_exact).abs());
+    }
+    let total_hubs = (SEEDS as usize * READS * COPIES) as f64;
+    let total_bonds = total_hubs * LEAVES as f64;
+    let hub_share = hub_neg as f64 / total_hubs;
+    let sat_share = sat_bonds as f64 / total_bonds;
+    let hub_tol = 4.0 * (p_exact * (1.0 - p_exact) / total_hubs).sqrt();
+    let sat_tol = 4.0 * (p_exact * (1.0 - p_exact) / total_bonds).sqrt();
+    let sat_seed_tol = 6.0 * (p_exact * (1.0 - p_exact) / (READS * COPIES * LEAVES) as f64).sqrt();
+    eprintln!(
+        "msa real sparse 16xS_24 byte mode: hub {hub_share:.4} (exact {p_exact:.4}, tol {hub_tol:.4}), sat {sat_share:.4} (tol {sat_tol:.4}, worst {worst_sat_seed:.4} / {sat_seed_tol:.4})"
+    );
+    assert!(
+        (hub_share - p_exact).abs() < hub_tol,
+        "real sparse byte mode hub mismatch: {hub_share:.4} vs {p_exact:.4}"
+    );
+    assert!(
+        (sat_share - p_exact).abs() < sat_tol && worst_sat_seed < sat_seed_tol,
+        "real sparse byte mode sat mismatch: {sat_share:.4}, worst {worst_sat_seed:.4} vs {p_exact:.4}"
+    );
+
+    // 3. Zero-field real-coupling ring relaxation (no domain-wall lockstep).
+    let ring16 = IsingGraph::new(
+        vec![0.0; 16],
+        vec![SQRT_2; 16],
+        (0..16).map(|i| (i, (i + 1) % 16)).collect(),
+    );
+    let relax = SampleParams {
+        num_reads: 64,
+        num_sweeps: 512,
+        sweeps_per_beta: 4,
+        beta_range: Some((0.1, 4.0)),
+        seed: 91,
+        ..SampleParams::default()
+    };
+    let reads = spins(KernelKind::Msa, &ring16, &relax, Storage::Sparse);
+    let best_e = reads
+        .iter()
+        .map(|s| real_energy(s, &ring16))
+        .fold(f64::INFINITY, f64::min);
+    let target = -16.0 * SQRT_2;
+    assert!(
+        (best_e - target).abs() < 1e-6,
+        "zero-field real ring did not relax to ground: got {best_e}, expected {target}"
+    );
+}

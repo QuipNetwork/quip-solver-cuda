@@ -466,6 +466,110 @@ fn dense_bipartite_models_reach_the_aligned_ground_state() {
     assert_every_chunk_reaches(&reads, expected, "unit K_30,30");
 }
 
+/// Weighted sparse MSA past degree 62 (K_71, degree 70) across Int8, Wide, and
+/// Float32 forced onto Storage::Sparse matches SA ground quality and keeps all
+/// reads distinct at fixed hot beta.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn weighted_sparse_above_degree_62_matches_sa() {
+    use quip_solver_cuda::capacity::Storage;
+    use quip_solver_cuda::streaming::sample_one_real_forced;
+
+    let n = 71;
+    let wide = dense_weighted(n);
+    let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+    for u in 0..n {
+        for v in (u + 1)..n {
+            edges.push((u, v));
+        }
+    }
+    let int8_graph = IsingGraph::new(vec![2.0; n], vec![-3.0; edges.len()], edges.clone());
+    let real_graph = IsingGraph::new(
+        vec![std::f64::consts::FRAC_1_SQRT_2; n],
+        vec![-std::f64::consts::SQRT_2; edges.len()],
+        edges,
+    );
+
+    let sa_best = sample_ising(device(KernelKind::Sa), &wide, &anneal(64, 2000), KernelKind::Sa)
+        .unwrap()
+        .iter()
+        .map(|r| r.energy_milli)
+        .min()
+        .unwrap();
+    let msa_wide = sample_one_real_forced(
+        device(KernelKind::Msa),
+        &wide,
+        &anneal(64, 2000),
+        Storage::Sparse,
+    )
+    .expect("wide K_71 sparse");
+    let msa_best = msa_wide
+        .iter()
+        .map(|r| energy_milli(&r.spins, &wide.h, &wide.j, &wide.edges))
+        .min()
+        .unwrap();
+    assert!(
+        msa_best <= sa_best + 5_000,
+        "wide K_71 sparse best {msa_best} trailed SA {sa_best}"
+    );
+
+    let int8_expected = energy_milli(&vec![-1i8; n], &int8_graph.h, &int8_graph.j, &int8_graph.edges);
+    let int8_reads = sample_one_real_forced(
+        device(KernelKind::Msa),
+        &int8_graph,
+        &anneal(64, 512),
+        Storage::Sparse,
+    )
+    .expect("int8 K_71 sparse");
+    assert_eq!(
+        int8_reads
+            .iter()
+            .map(|r| energy_milli(&r.spins, &int8_graph.h, &int8_graph.j, &int8_graph.edges))
+            .min()
+            .unwrap(),
+        int8_expected,
+        "int8 K_71 sparse ground state"
+    );
+
+    let real_expected = energy_milli(&vec![-1i8; n], &real_graph.h, &real_graph.j, &real_graph.edges);
+    let real_reads = sample_one_real_forced(
+        device(KernelKind::Msa),
+        &real_graph,
+        &anneal(64, 512),
+        Storage::Sparse,
+    )
+    .expect("real K_71 sparse");
+    assert_eq!(
+        real_reads
+            .iter()
+            .map(|r| energy_milli(&r.spins, &real_graph.h, &real_graph.j, &real_graph.edges))
+            .min()
+            .unwrap(),
+        real_expected,
+        "real K_71 sparse ground state"
+    );
+
+    let hot = SampleParams {
+        num_reads: 64,
+        num_sweeps: 32,
+        sweeps_per_beta: 4,
+        beta_range: Some((0.005, 0.005)),
+        seed: 17,
+        ..Default::default()
+    };
+    for (name, g) in [("wide", &wide), ("int8", &int8_graph), ("real", &real_graph)] {
+        let reads = sample_one_real_forced(device(KernelKind::Msa), g, &hot, Storage::Sparse)
+            .unwrap_or_else(|e| panic!("{name} K_71 hot: {e}"));
+        let uniq = reads
+            .iter()
+            .map(|r| &r.spins)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        assert_eq!(uniq, 64, "{name} K_71 sparse reads merged");
+    }
+}
+
 /// Where msa loses its advantage over sa. Prints one line for each degree and
 /// asserts nothing: the benchmark page records the table.
 #[cfg(feature = "long-tests")]
