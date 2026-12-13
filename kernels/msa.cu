@@ -81,10 +81,14 @@
 // ==============================================================================
 // Multi-spin constants
 // ==============================================================================
-// Bit planes of the satisfied-bond counter. MSA_MAX_DEG neighbours plus one
-// field bond need a count up to 63; six planes hold exactly that.
-#define MSA_PLANES    6
-#define MSA_MAX_COUNT 63
+// Bit planes of the fast satisfied-bond counter. MSA_MAX_DEG neighbours plus one
+// field bond need a count up to 63; six planes hold exactly that. Spins with
+// more than MSA_MAX_DEG neighbours use the wide MSA_WIDE_PLANES counter
+// (supporting up to 2^24 - 2 neighbours without carry wrap).
+#define MSA_PLANES      6
+#define MSA_MAX_COUNT   63
+#define MSA_WIDE_PLANES 25
+#define MSA_WIDE_BITS   24
 // Shared scratch after the spin state: MSA_MAX_FIELD + 1 u64 and MSA_ROW
 // bytes (capacity::MSA_FIXED_SHARED_BYTES). The packed path keeps its
 // threshold table there (MSA_KT_LEN).
@@ -126,15 +130,15 @@ typedef int msa_coef_t;
 #endif
 #define NEGLOG_MASK 65535
 #ifndef QUIP_MSA_COEF_F32
-// Integer coefficients take the packed path: every lane of every replica word
-// has its own draw, and a thread sums the bond weights of its lanes in packed
-// registers. Real coefficients keep the path that tests one lane at a time.
+// Integer coefficients take the packed SWAR path: a thread sums the bond
+// weights of its lanes in packed 8/16/32-bit registers.
 #define QUIP_MSA_PACKED
+#endif
 // Draws of 65536 that take a flip which leaves the energy unchanged: 15 in
 // 16. A colour class that always takes such a flip moves the walls of a
 // zero-field model in step, so two walls do not meet. Any probability below
-// one keeps detailed balance. The unit build and the real-coefficient build
-// leave one node out of each sweep instead (sit_out_node).
+// one keeps detailed balance. The unit build leaves one node out of each
+// sweep instead (sit_out_node).
 #define MSA_ZERO_ACCEPT 61440
 
 // A draw word holds four 16-bit table indexes (I32) or two 23-bit uniforms
@@ -160,7 +164,6 @@ typedef int msa_coef_t;
 #define MSA_RUNG_TABLE false
 #endif
 #define MSA_DRAW_LANES (1 << MSA_DRAW_SHIFT)
-#endif
 #ifndef QUIP_MSA_COEF_I8
 static_assert(sizeof(msa_coef_t) == 4, "wide coefficient storage is four bytes");
 #endif
@@ -480,71 +483,175 @@ __device__ __forceinline__ unsigned int msa_decide(
 
 // Accepted flips of `lanes` lanes of a spin, whose bits are `bi` and whose
 // neighbours' lanes start at bit `shift` of word `ww`. A neighbour is in
-// another colour class, so no thread writes its word in this step. `var` is
-// the spin itself: a missing neighbour reads its word at weight 0.
+// another colour class, so no thread writes its word in this step.
 //
 // In lane l the flip costs 2 * g, g = 2 * Q - A, where A is |h| + sum |J|
-// and Q is the weight of the satisfied bonds. Bond j is satisfied where
-// sign(J) ^ b_i ^ b_j is set (the unit build's l_ij), and the field is a
-// bond to a spin pinned at +1. Q is at most A, so lanes of W bits hold it
-// when no spin of the model has A at or above 2^W, and 32 / W lanes share a
-// register: one shift, one mask and one multiply-add then add a bond to
-// every lane of the register.
-template <bool SPILL>
+// and Q is the weight of the satisfied bonds. For W = 8 and W = 16, both
+// 32-lane halves stay in registers so every neighbour is read once at any
+// degree. For W = 32, lanes <= 32 takes one pass and lanes == 64 merges `a`
+// into the first half pass, streaming neighbours in 4-entry tiles.
+#define MSA_WEIGHTED_TILE 4
+
+template <bool SPILL, int W>
 __device__ __forceinline__ u64 msa_flips(
-    const int W, const SpinStore<SPILL>& st, int ww, int shift, int lanes, u64 bi, int h,
+    const SpinStore<SPILL>& st, int ww, int shift, int lanes, u64 bi, int h,
     const int* __restrict__ csr_col_ind, const msa_coef_t* __restrict__ my_J,
     int pstart, int pend, int var, u64 &draw0, u64 &draw1, MSA_RUNG_PARAMS
 ) {
     const unsigned int ones = W == 8 ? 0x01010101u : W == 16 ? 0x00010001u : 1u;
-    // The first MSA_CHUNK neighbours stay in registers for both halves.
-    // Their indexes and couplings come first: independent global loads, in
-    // flight together before the shared loads that need the indexes.
-    int nb[MSA_CHUNK];
-    int jj[MSA_CHUNK];
-    u64 su[MSA_CHUNK];
-    #pragma unroll
-    for (int q = 0; q < MSA_CHUNK; ++q) {
-        const int p = pstart + q;
-        const bool has = p < pend;
-        nb[q] = has ? __ldg(&csr_col_ind[p]) : var;
-        jj[q] = has ? (int)__ldg(&my_J[p]) : 0;
-    }
-    int a = abs(h);
-    #pragma unroll
-    for (int q = 0; q < MSA_CHUNK; ++q) {
-        // Spin bit 1 is -1.
-        su[q] = (st.at(nb[q], ww) >> shift) ^ bi ^ (jj[q] < 0 ? ~0ull : 0ull);
-        jj[q] = abs(jj[q]);
-        a += jj[q];
-    }
-    for (int p = pstart + MSA_CHUNK; p < pend; ++p) {
-        a += abs((int)__ldg(&my_J[p]));
-    }
     const u64 hu = bi ^ (h < 0 ? ~0ull : 0ull);
+    const int ah = abs(h);
+
+    if (W <= 16) {
+        unsigned int acc_lo[W];
+        unsigned int acc_hi[W];
+        #pragma unroll
+        for (int r = 0; r < W; ++r) {
+            acc_lo[r] = 0u;
+            acc_hi[r] = 0u;
+        }
+        msa_add_bond(acc_lo, W, ones, (unsigned int)hu, ah);
+        if (lanes > 32) {
+            msa_add_bond(acc_hi, W, ones, (unsigned int)(hu >> 32), ah);
+        }
+        int a = ah;
+        for (int base = pstart; base < pend; base += MSA_WEIGHTED_TILE) {
+            int nb[MSA_WEIGHTED_TILE];
+            int jj[MSA_WEIGHTED_TILE];
+            #pragma unroll
+            for (int q = 0; q < MSA_WEIGHTED_TILE; ++q) {
+                const int p = base + q;
+                const bool has = p < pend;
+                nb[q] = has ? __ldg(&csr_col_ind[p]) : var;
+                jj[q] = has ? (int)__ldg(&my_J[p]) : 0;
+            }
+            #pragma unroll
+            for (int q = 0; q < MSA_WEIGHTED_TILE; ++q) {
+                const int jv = jj[q];
+                const int aj = abs(jv);
+                a += aj;
+                const u64 su = (st.at(nb[q], ww) >> shift) ^ bi ^ (jv < 0 ? ~0ull : 0ull);
+                msa_add_bond(acc_lo, W, ones, (unsigned int)su, aj);
+                if (lanes > 32) {
+                    msa_add_bond(acc_hi, W, ones, (unsigned int)(su >> 32), aj);
+                }
+            }
+        }
+        const int nl0 = min(lanes, 32);
+        const unsigned int ok0 = MSA_RUNG_TABLE
+            ? msa_decide(acc_lo, W, nl0, a, draw0, draw1, true, MSA_RUNG_ARGS)
+            : msa_decide(acc_lo, W, nl0, a, draw0, draw1, false, MSA_RUNG_ARGS);
+        u64 accept = (u64)ok0;
+        if (lanes > 32) {
+            const int nl1 = lanes - 32;
+            const unsigned int ok1 = MSA_RUNG_TABLE
+                ? msa_decide(acc_hi, W, nl1, a, draw0, draw1, true, MSA_RUNG_ARGS)
+                : msa_decide(acc_hi, W, nl1, a, draw0, draw1, false, MSA_RUNG_ARGS);
+            accept |= (u64)ok1 << 32;
+        }
+        return accept;
+    }
+
+    int a = ah;
     u64 accept = 0ull;
     for (int half = 0; half * 32 < lanes; ++half) {
-        unsigned int acc[32];
+        unsigned int acc[W];
         #pragma unroll
         for (int r = 0; r < W; ++r) {
             acc[r] = 0u;
         }
-        msa_add_bond(acc, W, ones, (unsigned int)(hu >> (32 * half)), abs(h));
-        #pragma unroll
-        for (int q = 0; q < MSA_CHUNK; ++q) {
-            msa_add_bond(acc, W, ones, (unsigned int)(su[q] >> (32 * half)), jj[q]);
-        }
-        for (int p = pstart + MSA_CHUNK; p < pend; ++p) {
-            const int J = __ldg(&my_J[p]);
-            const u64 sj = st.at(__ldg(&csr_col_ind[p]), ww) >> shift;
-            msa_add_bond(acc, W, ones,
-                         (unsigned int)((sj ^ bi ^ (J < 0 ? ~0ull : 0ull)) >> (32 * half)), abs(J));
+        msa_add_bond(acc, W, ones, (unsigned int)(hu >> (32 * half)), ah);
+        for (int base = pstart; base < pend; base += MSA_WEIGHTED_TILE) {
+            int nb[MSA_WEIGHTED_TILE];
+            int jj[MSA_WEIGHTED_TILE];
+            #pragma unroll
+            for (int q = 0; q < MSA_WEIGHTED_TILE; ++q) {
+                const int p = base + q;
+                const bool has = p < pend;
+                nb[q] = has ? __ldg(&csr_col_ind[p]) : var;
+                jj[q] = has ? (int)__ldg(&my_J[p]) : 0;
+            }
+            #pragma unroll
+            for (int q = 0; q < MSA_WEIGHTED_TILE; ++q) {
+                const int jv = jj[q];
+                const int aj = abs(jv);
+                if (half == 0) {
+                    a += aj;
+                }
+                const u64 su = (st.at(nb[q], ww) >> shift) ^ bi ^ (jv < 0 ? ~0ull : 0ull);
+                msa_add_bond(acc, W, ones, (unsigned int)(su >> (32 * half)), aj);
+            }
         }
         const int nl = min(lanes - 32 * half, 32);
         const unsigned int ok = MSA_RUNG_TABLE
             ? msa_decide(acc, W, nl, a, draw0, draw1, true, MSA_RUNG_ARGS)
             : msa_decide(acc, W, nl, a, draw0, draw1, false, MSA_RUNG_ARGS);
         accept |= (u64)ok << (32 * half);
+    }
+    return accept;
+}
+#elif defined(QUIP_MSA_COEF_F32)
+// Real-coefficient Metropolis test for one lane whose flip costs 2 * g.
+__device__ __forceinline__ unsigned int msa_lane_ok_f32(
+    float g, u64 d, int slot, float beta
+) {
+    const float u = ((float)((d >> (32 * slot + 9)) & 0x7fffffull) + 0.5f) * 1.1920929e-7f;
+    const float p = (g == 0.0f) ? MSA_ZERO_ACCEPT * 1.52587890625e-5f : __expf(-beta * (2.0f * g));
+    return (unsigned int)(g < 0.0f) | (unsigned int)(u < p);
+}
+
+// Byte-mode flip mask for real-coefficient sparse spins. Processes `lanes`
+// (8, 16, 32, or 64) in register groups of MSA_F32_GROUP floats, streaming
+// neighbours in 4-entry tiles so each neighbour is read once per group.
+#define MSA_F32_GROUP 32
+#define MSA_WEIGHTED_TILE 4
+
+template <bool SPILL>
+__device__ __forceinline__ u64 msa_flips_f32(
+    const SpinStore<SPILL>& st, int ww, int shift, int lanes, u64 bi, float h,
+    const int* __restrict__ csr_col_ind, const msa_coef_t* __restrict__ my_J,
+    int pstart, int pend, int var, u64 &draw0, u64 &draw1, float beta
+) {
+    u64 accept = 0ull;
+    for (int l0 = 0; l0 < lanes; l0 += MSA_F32_GROUP) {
+        float acc[MSA_F32_GROUP];
+        #pragma unroll
+        for (int l = 0; l < MSA_F32_GROUP; ++l) {
+            acc[l] = h;
+        }
+        const int gshift = shift + l0;
+        for (int base = pstart; base < pend; base += MSA_WEIGHTED_TILE) {
+            int nb[MSA_WEIGHTED_TILE];
+            float jj[MSA_WEIGHTED_TILE];
+            #pragma unroll
+            for (int q = 0; q < MSA_WEIGHTED_TILE; ++q) {
+                const int p = base + q;
+                const bool has = p < pend;
+                nb[q] = has ? __ldg(&csr_col_ind[p]) : var;
+                jj[q] = has ? __ldg(&my_J[p]) : 0.0f;
+            }
+            #pragma unroll
+            for (int q = 0; q < MSA_WEIGHTED_TILE; ++q) {
+                const unsigned int sw = (unsigned int)(st.at(nb[q], ww) >> gshift);
+                const float jv = jj[q];
+                #pragma unroll
+                for (int l = 0; l < MSA_F32_GROUP; ++l) {
+                    acc[l] += ((sw >> l) & 1u) ? -jv : jv;
+                }
+            }
+        }
+        const int ng = min(lanes - l0, MSA_F32_GROUP);
+        for (int l = 0; l < ng; l += 2) {
+            const u64 d = lane_draw(draw0, draw1);
+            const unsigned int mine0 = (unsigned int)((bi >> (l0 + l)) & 1ull);
+            const unsigned int ok0 = msa_lane_ok_f32(mine0 ? acc[l] : -acc[l], d, 0, beta);
+            accept |= (u64)ok0 << (l0 + l);
+            if (l + 1 < ng) {
+                const unsigned int mine1 = (unsigned int)((bi >> (l0 + l + 1)) & 1ull);
+                const unsigned int ok1 = msa_lane_ok_f32(mine1 ? acc[l + 1] : -acc[l + 1], d, 1, beta);
+                accept |= (u64)ok1 << (l0 + l + 1);
+            }
+        }
     }
     return accept;
 }
@@ -592,6 +699,12 @@ __device__ __forceinline__ void compare_bit(u64 p, int b, u64 r, u64 &below, u64
 // words of a step, so their generator steps overlap. Lanes outside `care` are
 // zero. The branch on the bits of p is the same for every thread of a rung.
 __device__ __forceinline__ u64 bernoulli_lanes(u64 p, u64 care, MsaStreams &rs) {
+    if (p == ~0ull) {
+        return care;
+    }
+    if (p == 0ull) {
+        return 0ull;
+    }
     u64 below = 0ull;
     u64 open = care;
     for (int b = 63; b > 63 - MSA_BERNOULLI_BITS && warp_any(open != 0ull); b -= 2) {
@@ -680,117 +793,198 @@ __device__ __forceinline__ int count_satisfied(
     }
     return d;
 }
-#else
-// Metropolis test of one lane with its own draw. arm() turns the draw into the
-// threshold. The real-coefficient path of anneal_model and the dense kernel
-// use it; integer coefficients on sparse storage take the packed path.
-struct LaneTest {
-    u64 draw;
-#ifdef QUIP_MSA_LANE_I32
-    long long rung_beta;
-    int rung_cut;
-    const long long* neglog_table;
-    long long bound;
 
-    __device__ __forceinline__ void arm() {
-        bound = __ldg(&neglog_table[draw & NEGLOG_MASK]);
+// Wide bit-plane helpers for spins with degree > MSA_MAX_DEG.
+// Isolated in a __noinline__ helper so their 25-plane registers never bloat
+// the fast <= 62 degree path.
+__device__ __forceinline__ void add_planes_wide(u64* acc, const u64* add5) {
+    u64 carry = 0ull;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        const u64 a = acc[k];
+        const u64 b = (k < 5) ? add5[k] : 0ull;
+        const u64 t = a ^ b;
+        acc[k] = t ^ carry;
+        carry = (a & b) | (t & carry);
     }
-#else
-    float beta;
-    float u;
+}
 
-    __device__ __forceinline__ void arm() {
-        // 23 bits keep k + 0.5f exact, so u never reaches 1.0f.
-        u = ((float)(draw >> 41) + 0.5f) * 1.1920929e-7f;
+__device__ __forceinline__ u64 le_constant_wide(const u64* planes, int limit) {
+    const int bound = limit + 1;
+    if (bound >= (1 << MSA_WIDE_PLANES)) {
+        return ~0ull;
     }
-#endif
-
-    // Same predicate as the inline one in anneal_model's single-pass path.
-    __device__ __forceinline__ bool ok(msa_field_t field, u64 bi, int lane) const {
-        const msa_field_t de = ((bi >> lane) & 1ull) ? 2 * field : -2 * field;
-#ifdef QUIP_MSA_LANE_I32
-        return de <= 0 || (de <= rung_cut && (long long)de * rung_beta < bound);
-#else
-        return de <= 0 || u < __expf(-beta * (float)de);
-#endif
+    u64 ge = ~0ull;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        const u64 set = 0ull - (u64)((bound >> k) & 1);
+        const u64 p = planes[k];
+        const u64 both = p & ge;
+        const u64 either = p ^ ge;
+        ge = both | (either & ~set);
     }
-};
+    return ~ge;
+}
 
-// Accept mask of a real-coefficient spin denser than MSA_CHUNK. Lanes go in groups of
-// MSA_LANE_GROUP, whose partial fields stay in registers while the neighbour
-// words are reloaded chunk by chunk for each group. Integer sums are exact in
-// any order, so the result does not depend on the chunking. Only spins denser
-// than MSA_CHUNK come here; the others take the single-pass code in
-// anneal_model, whose neighbour words stay in registers.
-#define MSA_LANE_GROUP 8
+__device__ __forceinline__ void add_const_wide(u64* dst, const u64* src, int c) {
+    u64 carry = 0ull;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        const u64 a = src[k];
+        const u64 b = 0ull - (u64)((c >> k) & 1);
+        const u64 t = a ^ b;
+        dst[k] = t ^ carry;
+        carry = (a & b) | (t & carry);
+    }
+}
+
+__device__ __forceinline__ u64 le_planes_wide(const u64* a, const u64* b) {
+    u64 le = ~0ull;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        const u64 ak = a[k];
+        const u64 bk = b[k];
+        le = (~ak & bk) | (~(ak ^ bk) & le);
+    }
+    return le;
+}
+
+// Exact O(log d) bit-sliced Metropolis for wide-degree unit spins.
+// cut[0..23] holds p_bit[b] = q^(2^(b+1)) / (1 + q^(2^(b+1))) and
+// cut[24..48] holds p_ov[B] = (q^2)^(2^B), precomputed once per beta rung.
 template <bool SPILL>
-__device__ __forceinline__ u64 weighted_accept_dense(
-    const int* col_ind, const msa_coef_t* J, const SpinStore<SPILL>& st,
-    u64 bi, int w, int pstart, int pend, msa_field_t h, LaneTest test) {
-    test.arm();
-    u64 accept = 0ull;
-    for (int lane0 = 0; lane0 < 64; lane0 += MSA_LANE_GROUP) {
-        msa_field_t field[MSA_LANE_GROUP];
-        #pragma unroll
-        for (int l = 0; l < MSA_LANE_GROUP; ++l) {
-            field[l] = h;
-        }
-        for (int base = pstart; base < pend; base += MSA_CHUNK) {
-            msa_field_t jj[MSA_CHUNK];
-            u64 sw[MSA_CHUNK];
-            #pragma unroll
-            for (int q = 0; q < MSA_CHUNK; ++q) {
-                int p = base + q;
-                bool ok = p < pend;
-                int nb = ok ? __ldg(&col_ind[p]) : 0;
-                jj[q] = ok ? (msa_field_t)__ldg(&J[p]) : 0;
-                sw[q] = st.at(nb, w);
-            }
-            #pragma unroll
-            for (int l = 0; l < MSA_LANE_GROUP; ++l) {
-                #pragma unroll
-                for (int q = 0; q < MSA_CHUNK; ++q) {
-                    field[l] += ((sw[q] >> (lane0 + l)) & 1ull) ? -jj[q] : jj[q];
-                }
-            }
-        }
-        #pragma unroll
-        for (int l = 0; l < MSA_LANE_GROUP; ++l) {
-            // Shared draws couple real-valued replicas until all reads can
-            // collapse into one local minimum. Give each replica its own draw.
-            LaneTest lane_test = test;
-            lane_test.draw = splitmix64(test.draw ^ (u64)(w * 64 + lane0 + l));
-            lane_test.arm();
-            accept |= (u64)lane_test.ok(field[l], bi, lane0 + l) << (lane0 + l);
-        }
+__device__ __noinline__ u64 unit_accept_wide(
+    const MsaModel& mdl, const SpinStore<SPILL>& st,
+    u64 bi, int w, int pstart, int pend, int h,
+    u64 q1, u64 q2, const u64* cut, MsaStreams& rs
+) {
+    u64 planes[MSA_WIDE_PLANES];
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        planes[k] = 0ull;
     }
-    return accept;
+    int d = 0;
+    bool first_chunk = true;
+    for (int base = pstart; first_chunk || base < pend; base += MSA_CHUNK) {
+        int nb[MSA_CHUNK];
+        int jj[MSA_CHUNK];
+        #pragma unroll
+        for (int q = 0; q < MSA_CHUNK; ++q) {
+            const int p = base + q;
+            const bool ok = p < pend;
+            nb[q] = ok ? __ldg(&mdl.csr_col_ind[p]) : 0;
+            jj[q] = ok ? (int)__ldg(&mdl.J[p]) : 0;
+        }
+        u64 x[MSA_CHUNK + 1];
+        #pragma unroll
+        for (int q = 0; q < MSA_CHUNK; ++q) {
+            const int J = jj[q];
+            const u64 sj = st.at(nb[q], w);
+            const u64 l = ((J < 0) ? ~0ull : 0ull) ^ bi ^ sj;
+            x[q] = (J != 0) ? l : 0ull;
+            d += (J != 0);
+        }
+        if (first_chunk) {
+            x[MSA_CHUNK] = (h != 0) ? ((h < 0) ? ~bi : bi) : 0ull;
+            d += (h != 0);
+            first_chunk = false;
+        } else {
+            x[MSA_CHUNK] = 0ull;
+        }
+        u64 part[MSA_PLANES];
+        popcount21(x, part);
+        add_planes_wide(planes, part);
+    }
+
+    const int half = d >> 1;
+    const u64 settled = le_constant_wide(planes, half);
+    const u64 alive = ~settled;
+    if (!warp_any(alive != 0ull)) {
+        return settled;
+    }
+    const u64 first = bernoulli_lanes((d & 1) ? q1 : q2, alive, rs);
+    const int max_k = d - half - 1;
+    const int B = (max_k > 0) ? (32 - __clz((unsigned int)max_k)) : 0;
+    const u64 overflow = (B > 0) ? bernoulli_lanes(cut[MSA_WIDE_BITS + B], first, rs) : 0ull;
+    const u64 care = first & ~overflow;
+    if (!warp_any(care != 0ull)) {
+        return settled | overflow;
+    }
+
+    u64 g_planes[MSA_WIDE_PLANES];
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        g_planes[k] = 0ull;
+    }
+    for (int b = 0; b < MSA_WIDE_BITS && warp_any(b < B && care != 0ull); ++b) {
+        const u64 pb = cut[b];
+        if (pb == 0ull) {
+            break;
+        }
+        g_planes[b] = bernoulli_lanes(pb, (b < B) ? care : 0ull, rs);
+    }
+    u64 thresh[MSA_WIDE_PLANES];
+    add_const_wide(thresh, g_planes, half + 1);
+    return settled | overflow | (care & le_planes_wide(planes, thresh));
+}
+#else
+// Metropolis test of one dense weighted replica lane with its own draw.
+// Accepts flat moves (g == 0) unconditionally because dense MSA updates nodes
+// sequentially with sit_out_node rather than in simultaneous colour classes.
+__device__ __forceinline__ bool dense_weighted_ok(
+    msa_field_t field, unsigned int mine, u64 draw,
+#ifdef QUIP_MSA_LANE_I32
+    bool table, MSA_RUNG_PARAMS
+#else
+    float beta
+#endif
+) {
+    const msa_field_t g = mine ? field : -field;
+#ifdef QUIP_MSA_LANE_I32
+    if (g <= 0) {
+        return true;
+    }
+    const unsigned int k = (unsigned int)(draw & NEGLOG_MASK);
+    if (table) {
+        return k < (unsigned int)kt[min((unsigned int)g, kt_last)];
+    }
+    const int de = 2 * g;
+    return de <= rung_cut && (long long)de * rung_beta < __ldg(&neglog_table[k]);
+#else
+    if (g <= (msa_field_t)0) {
+        return true;
+    }
+    // 23 bits keep k + 0.5f exact, so u never reaches 1.0f.
+    const float u = ((float)(draw >> 41) + 0.5f) * 1.1920929e-7f;
+    return u < __expf(-beta * (float)(2 * g));
+#endif
 }
 #endif
 
 // Anneal one model and pack its reads. Returns true when the host aborted the
 // model (EXIT_ABORT); the caller then never publishes the slot. `cut`, `row`
 // and `s_abort` are the block's shared scratch.
-template <bool SPILL>
+// WIDE == false strips all wide-degree unit code at compile time so the
+// deg <= 62 mining kernel keeps its exact register count and zero stack frame.
+template <bool SPILL, bool WIDE = false>
 __device__ __forceinline__ bool anneal_model(
     const MsaModel& mdl, const SpinStore<SPILL>& st,
     u64* cut, unsigned char* row, int* s_abort, u64 draw0, u64 draw1) {
     const int tid = threadIdx.x;
     const int words = mdl.words;
-    // `words` is a power of two (1 or 2), so the word index is a mask.
-#ifndef QUIP_MSA_PACKED
+    // `words` is a power of two (1..=16), so the word index is a mask.
+#ifndef QUIP_MSA_WEIGHTED
     const int w = tid & (words - 1);
     const int g = tid / words;
     const int gstride = blockDim.x / words;
-#ifndef QUIP_MSA_WEIGHTED
     // The thread's stream plus a second one, seeded from the first stream's
     // words, so the two words of a Bernoulli step come from independent
     // generators. The initial state below advances only the first.
     MsaStreams rs;
     stream_seed(draw1 ^ 0xA5A5A5A55A5A5A5Aull, rs.b0, rs.b1);
-#endif
 #else
     const int word_shift = 31 - __clz(words);
+#ifdef QUIP_MSA_PACKED
 #ifdef QUIP_MSA_LANE_I32
     const long long* neglog_table = mdl.neglog_table;
     unsigned short* kt = (unsigned short*)cut;
@@ -812,6 +1006,7 @@ __device__ __forceinline__ bool anneal_model(
         }
         fmax = max(fmax, a);
     }
+#endif
 #endif
     const int total = mdl.N * words;
     const int packed_size = (mdl.N + 7) / 8;
@@ -849,9 +1044,36 @@ __device__ __forceinline__ bool anneal_model(
 
         float beta = __ldg(&mdl.beta_schedule[beta_idx]);
 #ifndef QUIP_MSA_WEIGHTED
-        // Acceptance of one and two steps of cost at this rung.
+        // Acceptance of one and two steps of cost at this rung, plus the
+        // binary-decomposed geometric bit probabilities for wide-degree spins
+        // in the unused cut[0..48] shared scratch (compiled only for WIDE).
         const u64 q1 = accept_cut(beta, 1);
         const u64 q2 = accept_cut(beta, 2);
+        if (WIDE) {
+            if (tid < MSA_WIDE_BITS) {
+                const double x = ldexp(-4.0 * (double)beta, tid);
+                if (x < -45.0) {
+                    cut[tid] = 0ull;
+                } else {
+                    const double rb = exp(x);
+                    const double p = rb / (1.0 + rb);
+                    cut[tid] = (u64)(p * 18446744073709551616.0);
+                }
+            }
+            if (tid <= MSA_WIDE_BITS) {
+                const double ox = ldexp(-4.0 * (double)beta, tid);
+                if (ox >= 0.0) {
+                    cut[MSA_WIDE_BITS + tid] = ~0ull;
+                } else if (ox < -45.0) {
+                    cut[MSA_WIDE_BITS + tid] = 0ull;
+                } else {
+                    const double p = exp(ox);
+                    cut[MSA_WIDE_BITS + tid] =
+                        (p >= 1.0) ? ~0ull : (u64)(p * 18446744073709551616.0);
+                }
+            }
+            __syncthreads();
+        }
 #endif
 #ifdef QUIP_MSA_LANE_I32
         const long long rung_beta = __ldg(&mdl.beta_fixed[beta_idx]);
@@ -877,7 +1099,7 @@ __device__ __forceinline__ bool anneal_model(
 #endif
 
         for (int sweep = 0; sweep < mdl.sweeps_per_beta; ++sweep) {
-#ifndef QUIP_MSA_PACKED
+#ifndef QUIP_MSA_WEIGHTED
             const u64 sweep_hash = splitmix64(
                 mdl.slot_seed ^ ((u64)beta_idx << 20) ^ (u64)sweep);
             // The last sweep of the anneal leaves no node out, so every node
@@ -890,7 +1112,7 @@ __device__ __forceinline__ bool anneal_model(
 #endif
 
             for (int c = 0; c < mdl.num_colors; ++c) {
-#ifdef QUIP_MSA_PACKED
+#ifdef QUIP_MSA_WEIGHTED
                 const int start = __ldg(&mdl.color_starts[c]);
                 const int cnt = __ldg(&mdl.color_counts[c]);
                 const int word_items = cnt * words;
@@ -908,10 +1130,10 @@ __device__ __forceinline__ bool anneal_model(
                         const int var = __ldg(&mdl.color_nodes[start + (wi >> word_shift)]);
                         unsigned int* own = (unsigned int*)&st.at(var, ww) + half;
                         const unsigned int mine = (*own >> l32) & 1u;
-                        int field = (int)__ldg(&mdl.h[var]);
+                        msa_field_t field = (msa_field_t)__ldg(&mdl.h[var]);
                         const int pend = __ldg(&mdl.csr_row_ptr[var + 1]);
                         for (int p = __ldg(&mdl.csr_row_ptr[var]); p < pend; ++p) {
-                            const int J = (int)__ldg(&mdl.J[p]);
+                            const msa_field_t J = (msa_field_t)__ldg(&mdl.J[p]);
                             // This warp's half of the neighbour's
                             // word, so no warp reads what another
                             // writes. Spin bit 1 is -1.
@@ -922,9 +1144,14 @@ __device__ __forceinline__ bool anneal_model(
                         // One draw word for each thread: it uses the
                         // top slot.
                         const u64 d = lane_draw(draw0, draw1);
+#ifdef QUIP_MSA_PACKED
                         const bool ok = msa_lane_ok(
                             mine ? field : -field, d, MSA_DRAW_LANES - 1,
                             MSA_RUNG_TABLE, MSA_RUNG_ARGS) != 0u;
+#else
+                        const bool ok = msa_lane_ok_f32(
+                            mine ? field : -field, d, MSA_DRAW_LANES - 1, beta) != 0u;
+#endif
                         const unsigned int flips = __ballot_sync(0xffffffffu, ok);
                         if (l32 == 0) {
                             *own ^= flips;
@@ -949,7 +1176,7 @@ __device__ __forceinline__ bool anneal_model(
                         const int ww = wi & (words - 1);
                         const int var = __ldg(&mdl.color_nodes[start + (wi >> word_shift)]);
                         const int shift = chunk * lanes;
-                        const int h = (int)__ldg(&mdl.h[var]);
+                        const msa_field_t h = (msa_field_t)__ldg(&mdl.h[var]);
                         const int pstart = __ldg(&mdl.csr_row_ptr[var]);
                         const int pend = __ldg(&mdl.csr_row_ptr[var + 1]);
                         // Other threads write the other bytes of this
@@ -963,21 +1190,26 @@ __device__ __forceinline__ bool anneal_model(
                                 bi |= (u64)own[b] << (8 * b);
                             }
                         }
-                        // The lane width that holds the largest field.
                         u64 accept;
+#ifdef QUIP_MSA_PACKED
+                        // The lane width that holds the largest field.
                         if (fmax < 256) {
-                            accept = msa_flips<SPILL>(8, st, ww, shift, lanes, bi, h,
+                            accept = msa_flips<SPILL, 8>(st, ww, shift, lanes, bi, h,
                             mdl.csr_col_ind, mdl.J, pstart, pend, var, draw0, draw1,
                             MSA_RUNG_ARGS);
                         } else if (fmax < 65536) {
-                            accept = msa_flips<SPILL>(16, st, ww, shift, lanes, bi, h,
+                            accept = msa_flips<SPILL, 16>(st, ww, shift, lanes, bi, h,
                             mdl.csr_col_ind, mdl.J, pstart, pend, var, draw0, draw1,
                             MSA_RUNG_ARGS);
                         } else {
-                            accept = msa_flips<SPILL>(32, st, ww, shift, lanes, bi, h,
+                            accept = msa_flips<SPILL, 32>(st, ww, shift, lanes, bi, h,
                             mdl.csr_col_ind, mdl.J, pstart, pend, var, draw0, draw1,
                             MSA_RUNG_ARGS);
                         }
+#else
+                        accept = msa_flips_f32<SPILL>(st, ww, shift, lanes, bi, h,
+                            mdl.csr_col_ind, mdl.J, pstart, pend, var, draw0, draw1, beta);
+#endif
                         const u64 next = bi ^ accept;
                         if (bytes == 8) {
                             st.at(var, ww) = next;
@@ -1000,62 +1232,15 @@ __device__ __forceinline__ bool anneal_model(
                     int pend = __ldg(&mdl.csr_row_ptr[var + 1]);
                     msa_field_t h = __ldg(&mdl.h[var]);
 
-#ifdef QUIP_MSA_WEIGHTED
-                    if (pend - pstart > MSA_CHUNK) {
-                        LaneTest test;
-                        // Same draw as the single-pass path below.
-                        test.draw = splitmix64(
-                            mdl.slot_seed ^ ((u64)beta_idx << 40)
-                            ^ ((u64)sweep << 20) ^ (u64)var);
-                        test.beta = beta;
-                        u64 bi = st.at(var, w);
-                        st.at(var, w) = bi ^ weighted_accept_dense<SPILL>(
-                            mdl.csr_col_ind, mdl.J, st, bi, w, pstart, pend, h, test);
-                        continue;
-                    }
-                    // Prefetch every neighbour index and coupling before
-                    // touching spin state.
-                    int nb[MSA_CHUNK];
-                    msa_field_t jj[MSA_CHUNK];
-                    #pragma unroll
-                    for (int q = 0; q < MSA_CHUNK; ++q) {
-                        int p = pstart + q;
-                        bool ok = p < pend;
-                        nb[q] = ok ? __ldg(&mdl.csr_col_ind[p]) : 0;
-                        jj[q] = ok ? (msa_field_t)__ldg(&mdl.J[p]) : 0;
-                    }
-
                     u64 bi = st.at(var, w);
-                    u64 sw[MSA_CHUNK];
-                    #pragma unroll
-                    for (int q = 0; q < MSA_CHUNK; ++q) {
-                        sw[q] = st.at(nb[q], w);
+                    if (!WIDE || pend - pstart <= MSA_MAX_DEG) {
+                        u64 planes[MSA_PLANES];
+                        int d = count_satisfied(mdl, st, bi, w, pstart, pend, h, planes);
+                        st.at(var, w) = bi ^ metropolis_lanes(planes, d, q1, q2, rs);
+                    } else {
+                        st.at(var, w) = bi ^ unit_accept_wide(
+                            mdl, st, bi, w, pstart, pend, h, q1, q2, cut, rs);
                     }
-                    const u64 draw = splitmix64(
-                        mdl.slot_seed ^ ((u64)beta_idx << 40)
-                        ^ ((u64)sweep << 20) ^ (u64)var);
-                    u64 accept = 0ull;
-                    for (int lane = 0; lane < 64; ++lane) {
-                        msa_field_t field = h;
-                        #pragma unroll
-                        for (int q = 0; q < MSA_CHUNK; ++q) {
-                            // Spin bit 1 is -1. Missing neighbours have J = 0.
-                            field += ((sw[q] >> lane) & 1ull) ? -jj[q] : jj[q];
-                        }
-                        LaneTest test;
-                        test.draw = splitmix64(draw ^ (u64)(w * 64 + lane));
-                        test.beta = beta;
-                        test.arm();
-                        const bool ok = test.ok(field, bi, lane);
-                        accept |= (u64)ok << lane;
-                    }
-                    st.at(var, w) = bi ^ accept;
-#else
-                    u64 bi = st.at(var, w);
-                    u64 planes[MSA_PLANES];
-                    int d = count_satisfied(mdl, st, bi, w, pstart, pend, h, planes);
-                    st.at(var, w) = bi ^ metropolis_lanes(planes, d, q1, q2, rs);
-#endif
                 }
 #endif
                 __syncthreads();
@@ -1103,7 +1288,8 @@ __device__ __forceinline__ bool anneal_model(
 // at k_shared) and passes it as the launch's shared_mem_bytes. spill_state
 // holds (N - k_shared) * words u64 per nonce, nonce-major.
 
-extern "C" __global__ void cuda_msa_self_feeding(
+template <bool WIDE>
+__device__ __forceinline__ void run_msa_self_feeding(
     const int* __restrict__ csr_row_ptr,
     const int* __restrict__ csr_col_ind,
     const int* __restrict__ color_starts,
@@ -1126,21 +1312,19 @@ extern "C" __global__ void cuda_msa_self_feeding(
     unsigned int base_seed,
     int words,
     u64* spill_state,
-    int k_shared
+    int k_shared,
+    u64* smem,
+    int* s_active_slot,
+    int* s_abort
 #ifdef QUIP_MSA_LANE_I32
     , const long long* __restrict__ beta_fixed // [slot_idx][num_betas]
     , const int* __restrict__ delta_cut // [slot_idx][num_betas]
     , const long long* __restrict__ neglog_table
 #endif
 ) {
-    extern __shared__ u64 smem[];
     u64* state = smem;                                             // k_shared * words
     u64* cut = smem + (size_t)k_shared * (size_t)words;            // MSA_MAX_FIELD + 1
     unsigned char* row = (unsigned char*)(cut + (MSA_MAX_FIELD + 1));  // MSA_ROW
-    // Static members. capacity::MSA_STATIC_SHARED_BYTES (16) bounds their
-    // size: the host refuses a loaded function that reports more.
-    __shared__ int s_active_slot;
-    __shared__ int s_abort;
 
     int tid = threadIdx.x;
     int nonce_id = blockIdx.x;
@@ -1176,10 +1360,10 @@ extern "C" __global__ void cuda_msa_self_feeding(
             }
             __nanosleep(10000);  // 10us
         }
-        s_active_slot = active_slot;
+        *s_active_slot = active_slot;
     }
     __syncthreads();
-    active_slot = s_active_slot;
+    active_slot = *s_active_slot;
     if (active_slot < 0) return;
 
     u64* my_spill = spill_state
@@ -1221,8 +1405,8 @@ extern "C" __global__ void cuda_msa_self_feeding(
         stream_seed(mdl.slot_seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull), draw0, draw1);
 
         const bool aborted = (k_shared >= N)
-            ? anneal_model<false>(mdl, all_shared, cut, row, &s_abort, draw0, draw1)
-            : anneal_model<true>(mdl, split, cut, row, &s_abort, draw0, draw1);
+            ? anneal_model<false, WIDE>(mdl, all_shared, cut, row, s_abort, draw0, draw1)
+            : anneal_model<true, WIDE>(mdl, split, cut, row, s_abort, draw0, draw1);
 
         // All threads done writing samples
         __syncthreads();
@@ -1238,13 +1422,13 @@ extern "C" __global__ void cuda_msa_self_feeding(
             if (aborted) {
                 // Never publish a half-annealed model: the host reads only
                 // slots it saw COMPLETE.
-                s_active_slot = -1;
+                *s_active_slot = -1;
             } else {
                 nonce_ctrl[ctrl_base + active_slot] = SLOT_COMPLETE;
 
                 // Check exit flag
                 if (nonce_ctrl[ctrl_base + CTRL_EXIT_NOW]) {
-                    s_active_slot = -1;
+                    *s_active_slot = -1;
                 } else {
                     // Find next READY slot. Waits through transient feeder
                     // starvation; only an explicit host EXIT_NOW ends it
@@ -1272,39 +1456,220 @@ extern "C" __global__ void cuda_msa_self_feeding(
                         nonce_ctrl[ctrl_base + CTRL_ACTIVE_SLOT] = next_slot;
                         __threadfence();
                     }
-                    s_active_slot = next_slot;
+                    *s_active_slot = next_slot;
                 }
             }
         }
         __syncthreads();
-        active_slot = s_active_slot;
+        active_slot = *s_active_slot;
         if (active_slot < 0) return;
     }
 }
 
-// Dense Binary MSA: one 256-thread block per instance, three independent
-// row-major i8 coefficient matrices (one per slot). Keeping all three copies
-// preserves overlapped uploads and the sparse slot/control protocol. i8,
-// rather than packed signs, keeps zero/diagonal entries explicit and leaves
-// msa_coef_t as the coefficient seam for weighted lanes. This trades capacity
-// for simple uploads and direct coefficient loads.
+extern "C" __global__ void cuda_msa_self_feeding(
+    const int* __restrict__ csr_row_ptr,
+    const int* __restrict__ csr_col_ind,
+    const int* __restrict__ color_starts,
+    const int* __restrict__ color_counts,
+    const int* __restrict__ color_nodes,
+    int num_colors,
+    const msa_coef_t* __restrict__ slot_J_vals,
+    const msa_coef_t* __restrict__ slot_h_vals,
+    signed char* slot_samples,
+    int* slot_energies,
+    const float* __restrict__ beta_schedule, // [slot_idx][num_betas]
+    int num_betas,
+    int sweeps_per_beta,
+    volatile int* nonce_ctrl,
+    int num_nonces,
+    int num_reads,
+    int N,
+    int nnz,
+    int max_packed_size,
+    unsigned int base_seed,
+    int words,
+    u64* spill_state,
+    int k_shared
+#ifdef QUIP_MSA_LANE_I32
+    , const long long* __restrict__ beta_fixed // [slot_idx][num_betas]
+    , const int* __restrict__ delta_cut // [slot_idx][num_betas]
+    , const long long* __restrict__ neglog_table
+#endif
+) {
+    extern __shared__ u64 smem[];
+    // Static members. capacity::MSA_STATIC_SHARED_BYTES (16) bounds their
+    // size: the host refuses a loaded function that reports more.
+    __shared__ int s_active_slot;
+    __shared__ int s_abort;
+    run_msa_self_feeding<false>(
+        csr_row_ptr, csr_col_ind, color_starts, color_counts, color_nodes, num_colors,
+        slot_J_vals, slot_h_vals, slot_samples, slot_energies, beta_schedule,
+        num_betas, sweeps_per_beta, nonce_ctrl, num_nonces, num_reads, N, nnz,
+        max_packed_size, base_seed, words, spill_state, k_shared,
+        smem, &s_active_slot, &s_abort
+#ifdef QUIP_MSA_LANE_I32
+        , beta_fixed, delta_cut, neglog_table
+#endif
+    );
+}
+
+#ifndef QUIP_MSA_WEIGHTED
+extern "C" __global__ void cuda_msa_wide_self_feeding(
+    const int* __restrict__ csr_row_ptr,
+    const int* __restrict__ csr_col_ind,
+    const int* __restrict__ color_starts,
+    const int* __restrict__ color_counts,
+    const int* __restrict__ color_nodes,
+    int num_colors,
+    const msa_coef_t* __restrict__ slot_J_vals,
+    const msa_coef_t* __restrict__ slot_h_vals,
+    signed char* slot_samples,
+    int* slot_energies,
+    const float* __restrict__ beta_schedule, // [slot_idx][num_betas]
+    int num_betas,
+    int sweeps_per_beta,
+    volatile int* nonce_ctrl,
+    int num_nonces,
+    int num_reads,
+    int N,
+    int nnz,
+    int max_packed_size,
+    unsigned int base_seed,
+    int words,
+    u64* spill_state,
+    int k_shared
+) {
+    extern __shared__ u64 smem[];
+    __shared__ int s_active_slot;
+    __shared__ int s_abort;
+    run_msa_self_feeding<true>(
+        csr_row_ptr, csr_col_ind, color_starts, color_counts, color_nodes, num_colors,
+        slot_J_vals, slot_h_vals, slot_samples, slot_energies, beta_schedule,
+        num_betas, sweeps_per_beta, nonce_ctrl, num_nonces, num_reads, N, nnz,
+        max_packed_size, base_seed, words, spill_state, k_shared,
+        smem, &s_active_slot, &s_abort
+    );
+}
+#endif
+
+// Dense Binary and Weighted MSA: one 256-thread block per instance, three
+// independent row-major coefficient matrices (one per slot). Keeping all three
+// copies preserves overlapped uploads and the sparse slot/control protocol.
 //
-// Visit spins in fixed index order. All threads pack one coefficient row into
-// shared sign/presence bit vectors. Replica lanes then compute local fields
-// with population counts and decide flips. Zero entries and diagonal terms
-// are masked out. No colouring or degree-limited bit counter is used.
-// Spins retain the 64-replicas-per-u64 layout (one or two words). A second,
-// transposed bit vector packs 32 nodes per u32 for each replica, with replica
-// as the contiguous axis. This makes field reads coalesced and replaces
-// scalar neighbour updates with population counts over 32 bonds at a time.
-// Both spin layouts live in global memory. Dynamic shared memory holds two
-// packed coefficient rows and four ballot words, far below Turing's budget.
-// RNG state depends only on seed, slot and replica. Initial spin words use
-// a separate counter hash so increasing N does not advance the update RNG.
-// Weighted builds keep the same matrix/spin layouts and slot protocol. All
-// threads load 256 coefficients at a time into shared memory, then replica
-// lanes sum signed coefficients in i32 or f32. Fixed-size tiles bound shared
-// memory independently of N. LaneTest preserves the sparse acceptance rules.
+// Visit spins in fixed index order with sit_out_node. Spins retain the
+// 64-replicas-per-u64 layout (power-of-two words in 1..=16, up to 1,024 reads)
+// plus a transposed 32-nodes-per-u32 view contiguous along the replica axis.
+// When replicas < 256 (64 or 128), all 256 threads cooperate across columns
+// with stride = 256 / replicas and reduce through shared partial[256]. When
+// replicas >= 256 (256, 512, or 1,024), each row/tile of J is read from DRAM
+// once while each thread accumulates PASSES = replicas / 256 replicas in
+// registers (templated on PASSES in {1, 2, 4} to avoid local-memory spills).
+// Integer weighted builds also populate the per-rung kt[MSA_KT_LEN] table in
+// dynamic shared memory. RNG state depends only on seed, slot, and thread.
+#ifndef QUIP_MSA_WEIGHTED
+template <int PASSES>
+__device__ __forceinline__ void dense_binary_tile_step(
+    int node, int N, int node_words, int replicas, int num_reads, int tid,
+    int h_node, float beta,
+    const unsigned int* row_signs, const unsigned int* row_present,
+    unsigned int* by_replica, unsigned int* ballots,
+    u64 &draw0, u64 &draw1
+) {
+    int fields[PASSES];
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        fields[p] = h_node;
+    }
+    for (int w = 0; w < node_words; ++w) {
+        const unsigned int present = row_present[w];
+        const unsigned int signs = row_signs[w];
+        const int base_pop = __popc(present);
+        const unsigned int* br = by_replica + (size_t)w * replicas + tid;
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const unsigned int disagree = (br[p * 256] ^ signs) & present;
+            fields[p] += base_pop - 2 * __popc(disagree);
+        }
+    }
+    const size_t node_row = (size_t)(node >> 5) * replicas;
+    const unsigned int node_bit = 1u << (node & 31);
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int rep = p * 256 + tid;
+        const unsigned int cur = by_replica[node_row + rep];
+        const int spin = (cur & node_bit) ? -1 : 1;
+        const int delta = -2 * spin * fields[p];
+        const float u = (float)((lane_draw(draw0, draw1) >> 40) + 1ull) * (1.0f / 16777216.0f);
+        const bool flip = rep < num_reads && (delta <= 0 || u < __expf(-beta * (float)delta));
+        if (flip) by_replica[node_row + rep] = cur ^ node_bit;
+        const unsigned int mask = __ballot_sync(0xffffffffu, flip);
+        if ((tid & 31) == 0) ballots[p * 8 + (tid >> 5)] = mask;
+    }
+}
+#else
+template <int PASSES>
+__device__ __forceinline__ void dense_weighted_tile_step(
+    int node, int N, int replicas, int num_reads, int tid,
+    const msa_coef_t* __restrict__ J_row, msa_field_t h_node,
+    msa_field_t* row, unsigned int* by_replica, unsigned int* ballots,
+    u64 &draw0, u64 &draw1,
+#ifdef QUIP_MSA_LANE_I32
+    bool table, MSA_RUNG_PARAMS
+#else
+    float beta
+#endif
+) {
+    msa_field_t fields[PASSES];
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        fields[p] = h_node;
+    }
+    for (int base = 0; base < N; base += 256) {
+        const int j = base + tid;
+        row[tid] = (j < N && j != node) ? (msa_field_t)__ldg(&J_row[j]) : (msa_field_t)0;
+        __syncthreads();
+        for (int offset = 0; offset < 256 && base + offset < N; offset += 32) {
+            unsigned int spins[PASSES];
+            const unsigned int* br =
+                by_replica + (size_t)((base + offset) >> 5) * replicas + tid;
+            #pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                spins[p] = br[p * 256];
+            }
+            #pragma unroll
+            for (int bit = 0; bit < 32; ++bit) {
+                const msa_field_t coef = row[offset + bit];
+                #pragma unroll
+                for (int p = 0; p < PASSES; ++p) {
+                    fields[p] += ((spins[p] >> bit) & 1u) ? -coef : coef;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const size_t node_row = (size_t)(node >> 5) * replicas;
+    const unsigned int node_bit = 1u << (node & 31);
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int rep = p * 256 + tid;
+        const unsigned int cur = by_replica[node_row + rep];
+        const unsigned int mine = (cur & node_bit) ? 1u : 0u;
+        const u64 d = lane_draw(draw0, draw1);
+        const bool flip = rep < num_reads && dense_weighted_ok(
+            fields[p], mine, d,
+#ifdef QUIP_MSA_LANE_I32
+            table, MSA_RUNG_ARGS
+#else
+            beta
+#endif
+        );
+        if (flip) by_replica[node_row + rep] = cur ^ node_bit;
+        const unsigned int mask = __ballot_sync(0xffffffffu, flip);
+        if ((tid & 31) == 0) ballots[p * 8 + (tid >> 5)] = mask;
+    }
+}
+#endif
+
 extern "C" __global__ void cuda_msa_dense_self_feeding(
     const msa_coef_t* __restrict__ slot_J_vals,
     const msa_coef_t* __restrict__ slot_h_vals,
@@ -1333,10 +1698,15 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
 #ifndef QUIP_MSA_WEIGHTED
     unsigned int* row_signs = dense_scratch;
     unsigned int* row_present = row_signs + node_words;
-    unsigned int* ballots = row_present + node_words; // 4 entries
+    int* partial = (int*)(row_present + node_words); // 256 entries
+    unsigned int* ballots = (unsigned int*)(partial + 256); // 32 entries
 #else
-    msa_coef_t* row = (msa_coef_t*)dense_scratch;
-    unsigned int* ballots = (unsigned int*)(row + 256); // 4 entries
+    msa_field_t* row = (msa_field_t*)dense_scratch; // 256 entries (1,024 bytes)
+    msa_field_t* partial = row + 256; // 256 entries (1,024 bytes)
+    unsigned int* ballots = (unsigned int*)(partial + 256); // 32 entries (128 bytes)
+#ifdef QUIP_MSA_LANE_I32
+    unsigned short* kt = (unsigned short*)(ballots + 32); // MSA_KT_LEN entries
+#endif
 #endif
     __shared__ int s_active_slot;
     __shared__ int s_abort;
@@ -1376,29 +1746,79 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
         u64 draw0, draw1;
         stream_seed(seed ^ ((u64)(tid + 1) * 0x9E3779B97F4A7C15ull), draw0, draw1);
         for (int i = tid; i < N * words; i += blockDim.x) {
-            state[i] = splitmix64(seed ^ ((u64)(i / words) << 2) ^ (u64)(i % words));
+            state[i] = splitmix64(seed ^ ((u64)(i / words) << 8) ^ (u64)(i % words));
         }
+        if (tid == 0) s_abort = nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT;
         __syncthreads();
-        // Build the transposed view once. Each replica lane owns its word.
-        for (int w = 0; w < node_words; ++w) {
-            if (tid == 0) s_abort = nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT;
-            __syncthreads();
-            if (s_abort) break;
-            if (tid < replicas) {
+        // Build the transposed view once across all replicas (up to 1,024).
+        for (int w = 0; w < node_words && !s_abort; ++w) {
+            if ((w & 63) == 63) {
+                if (tid == 0) s_abort = nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT;
+                __syncthreads();
+                if (s_abort) break;
+            }
+            for (int rep = tid; rep < replicas; rep += blockDim.x) {
                 unsigned int bits = 0;
+                const int rw = rep >> 6;
+                const int rb = rep & 63;
                 for (int bit = 0; bit < 32; ++bit) {
                     const int node = w * 32 + bit;
                     if (node < N) {
-                        bits |= (unsigned int)((state[node * words + tid / 64] >> (tid % 64)) & 1ull) << bit;
+                        bits |= (unsigned int)((state[(size_t)node * words + rw] >> rb) & 1ull) << bit;
                     }
                 }
-                by_replica[(size_t)w * replicas + tid] = bits;
+                by_replica[(size_t)w * replicas + rep] = bits;
             }
         }
         __syncthreads();
+#ifdef QUIP_MSA_LANE_I32
+        int fmax = 0;
+        if (!s_abort) {
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int warps = blockDim.x >> 5;
+            for (int i = warp; i < N; i += warps) {
+                int row_sum = 0;
+                const msa_coef_t* Ji = J + (size_t)i * N;
+                for (int j = lane; j < N; j += 32) {
+                    if (j != i) row_sum += abs((int)__ldg(&Ji[j]));
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    row_sum += __shfl_down_sync(0xffffffffu, row_sum, off);
+                }
+                if (lane == 0) {
+                    row_sum += abs((int)__ldg(&h[i]));
+                    fmax = max(fmax, row_sum);
+                }
+            }
+        }
+        int* fmax_shared = (int*)ballots;
+        if (tid == 0) *fmax_shared = 0;
+        __syncthreads();
+        if ((tid & 31) == 0) atomicMax(fmax_shared, fmax);
+        __syncthreads();
+        fmax = *fmax_shared;
+        const long long kt_min_beta = (__ldg(&neglog_table[NEGLOG_MASK]) + 1) / 2;
+#endif
         for (int beta_idx = 0; beta_idx < num_betas && !s_abort; ++beta_idx) {
-#ifndef QUIP_MSA_LANE_I32
-            const float beta = beta_schedule[(size_t)slot * num_betas + beta_idx];
+#ifdef QUIP_MSA_LANE_I32
+            const long long rung_beta = __ldg(&beta_fixed[(size_t)slot * num_betas + beta_idx]);
+            const int rung_cut = __ldg(&delta_cut[(size_t)slot * num_betas + beta_idx]);
+            const int g_lim = max(0, min(fmax, rung_cut >> 1));
+            const unsigned int kt_last =
+                (g_lim + 2 <= MSA_KT_LEN && rung_beta >= kt_min_beta)
+                    ? (unsigned int)(g_lim + 1) : 0u;
+            if (kt_last != 0u) {
+                for (int g = tid; g <= g_lim + 1; g += blockDim.x) {
+                    kt[g] = (g >= 1 && g <= g_lim)
+                        ? (unsigned short)msa_threshold(2ll * g * rung_beta, neglog_table)
+                        : (unsigned short)0;
+                }
+            }
+            __syncthreads();
+#else
+            const float beta = __ldg(&beta_schedule[(size_t)slot * num_betas + beta_idx]);
 #endif
             for (int sweep = 0; sweep < sweeps_per_beta && !s_abort; ++sweep) {
                 // One node sits each sweep out for every replica; the last
@@ -1410,77 +1830,174 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
                     : sit_out_node(
                           splitmix64(seed ^ ((u64)beta_idx << 20) ^ (u64)sweep), 0, N);
                 for (int node = 0; node < N; ++node) {
+                    if ((node & 63) == 0) {
+                        if (tid == 0) s_abort = nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT;
+                        __syncthreads();
+                        if (s_abort) break;
+                    }
                     if (node == skip) {
                         continue;
                     }
-                    if (tid == 0) s_abort = nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT;
-                    __syncthreads();
-                    if (s_abort) break;
+                    const msa_coef_t* J_row = J + (size_t)node * N;
 #ifndef QUIP_MSA_WEIGHTED
                     // Every warp votes, including padding lanes in the last
                     // tile, so each ballot has its complete participation mask.
                     for (int base = 0; base < N; base += blockDim.x) {
                         const int j = base + tid;
-                        const int coef = j < N && j != node ? (int)J[(size_t)node * N + j] : 0;
+                        const int coef = j < N && j != node ? (int)__ldg(&J_row[j]) : 0;
                         const unsigned int signs = __ballot_sync(0xffffffffu, coef < 0);
                         const unsigned int present = __ballot_sync(0xffffffffu, coef != 0);
                         if ((tid & 31) == 0 && j < N) {
-                            row_signs[j / 32] = signs;
-                            row_present[j / 32] = present;
+                            row_signs[j >> 5] = signs;
+                            row_present[j >> 5] = present;
                         }
                     }
                     __syncthreads();
-                    if (tid < replicas) {
-                        int field = h[node];
-                        for (int w = 0; w < node_words; ++w) {
-                            const unsigned int present = row_present[w];
-                            const unsigned int disagree = (by_replica[(size_t)w * replicas + tid] ^ row_signs[w]) & present;
-                            field += __popc(present) - 2 * __popc(disagree);
+                    const int h_node = (int)__ldg(&h[node]);
+                    if (replicas < 256) {
+                        int field = h_node;
+                        if (node_words >= 32) {
+                            // Cooperative column striping pays off once each
+                            // thread has enough 32-spin chunks to amortise the
+                            // reduction barrier.
+                            const int stride = 256 / replicas;
+                            const int rep = tid & (replicas - 1);
+                            const int sub = tid / replicas;
+                            int acc = 0;
+                            for (int w = sub; w < node_words; w += stride) {
+                                const unsigned int present = row_present[w];
+                                const unsigned int disagree =
+                                    (by_replica[(size_t)w * replicas + rep] ^ row_signs[w]) & present;
+                                acc += __popc(present) - 2 * __popc(disagree);
+                            }
+                            partial[sub * replicas + rep] = acc;
+                            __syncthreads();
+                            if (tid < replicas) {
+                                for (int s = 0; s < stride; ++s) {
+                                    field += partial[s * replicas + tid];
+                                }
+                            }
+                        } else if (tid < replicas) {
+                            for (int w = 0; w < node_words; ++w) {
+                                const unsigned int present = row_present[w];
+                                const unsigned int disagree =
+                                    (by_replica[(size_t)w * replicas + tid] ^ row_signs[w]) & present;
+                                field += __popc(present) - 2 * __popc(disagree);
+                            }
                         }
-                        const int spin = (state[node * words + tid / 64] >> (tid % 64)) & 1ull ? -1 : 1;
-                        const int delta = -2 * spin * field;
-                        // Always advance once per spin, even on downhill moves.
-                        const float u = (float)((lane_draw(draw0, draw1) >> 40) + 1ull) * (1.0f / 16777216.0f);
-                        const bool flip = tid < num_reads && (delta <= 0 || u < __expf(-beta * (float)delta));
-#else
-                    msa_field_t field = h[node];
-                    for (int base = 0; base < N; base += 256) {
-                        const int j = base + tid;
-                        row[tid] = j < N && j != node ? J[(size_t)node * N + j] : 0;
-                        __syncthreads();
                         if (tid < replicas) {
-                            for (int offset = 0; offset < 256 && base + offset < N; offset += 32) {
-                                const unsigned int spins = by_replica[(size_t)((base + offset) / 32) * replicas + tid];
+                            const size_t node_row = (size_t)(node >> 5) * replicas;
+                            const unsigned int node_bit = 1u << (node & 31);
+                            const unsigned int cur = by_replica[node_row + tid];
+                            const int spin = (cur & node_bit) ? -1 : 1;
+                            const int delta = -2 * spin * field;
+                            // Always advance once per spin, even on downhill moves.
+                            const float u =
+                                (float)((lane_draw(draw0, draw1) >> 40) + 1ull) * (1.0f / 16777216.0f);
+                            const bool flip =
+                                tid < num_reads && (delta <= 0 || u < __expf(-beta * (float)delta));
+                            if (flip) by_replica[node_row + tid] = cur ^ node_bit;
+                            const unsigned int mask = __ballot_sync(0xffffffffu, flip);
+                            if ((tid & 31) == 0) ballots[tid >> 5] = mask;
+                        }
+                    } else if (replicas == 256) {
+                        dense_binary_tile_step<1>(
+                            node, N, node_words, replicas, num_reads, tid, h_node, beta,
+                            row_signs, row_present, by_replica, ballots, draw0, draw1);
+                    } else if (replicas == 512) {
+                        dense_binary_tile_step<2>(
+                            node, N, node_words, replicas, num_reads, tid, h_node, beta,
+                            row_signs, row_present, by_replica, ballots, draw0, draw1);
+                    } else {
+                        dense_binary_tile_step<4>(
+                            node, N, node_words, replicas, num_reads, tid, h_node, beta,
+                            row_signs, row_present, by_replica, ballots, draw0, draw1);
+                    }
+#else
+                    const msa_field_t h_node = (msa_field_t)__ldg(&h[node]);
+                    if (replicas < 256) {
+                        const int stride = 256 / replicas;
+                        const int rep = tid & (replicas - 1);
+                        const int sub = tid / replicas;
+                        msa_field_t acc = (msa_field_t)0;
+                        for (int base = 0; base < N; base += 256) {
+                            const int j = base + tid;
+                            row[tid] = (j < N && j != node)
+                                ? (msa_field_t)__ldg(&J_row[j])
+                                : (msa_field_t)0;
+                            __syncthreads();
+                            for (int c = sub; c < 8 && base + c * 32 < N; c += stride) {
+                                const int offset = c * 32;
+                                const unsigned int spins =
+                                    by_replica[(size_t)((base + offset) >> 5) * replicas + rep];
                                 #pragma unroll
                                 for (int bit = 0; bit < 32; ++bit) {
                                     const msa_field_t coef = row[offset + bit];
-                                    field += (spins >> bit) & 1u ? -coef : coef;
+                                    acc += ((spins >> bit) & 1u) ? -coef : coef;
                                 }
                             }
+                            __syncthreads();
                         }
+                        partial[sub * replicas + rep] = acc;
                         __syncthreads();
-                    }
-                    if (tid < replicas) {
-                        LaneTest test;
-                        test.draw = lane_draw(draw0, draw1);
+                        if (tid < replicas) {
+                            msa_field_t field = h_node;
+                            for (int s = 0; s < stride; ++s) {
+                                field += partial[s * replicas + tid];
+                            }
+                            const size_t node_row = (size_t)(node >> 5) * replicas;
+                            const unsigned int node_bit = 1u << (node & 31);
+                            const unsigned int cur = by_replica[node_row + tid];
+                            const unsigned int mine = (cur & node_bit) ? 1u : 0u;
+                            const u64 d = lane_draw(draw0, draw1);
+                            const bool flip = tid < num_reads && dense_weighted_ok(
+                                field, mine, d,
 #ifdef QUIP_MSA_LANE_I32
-                        test.rung_beta = beta_fixed[(size_t)slot * num_betas + beta_idx];
-                        test.rung_cut = delta_cut[(size_t)slot * num_betas + beta_idx];
-                        test.neglog_table = neglog_table;
+                                MSA_RUNG_TABLE, MSA_RUNG_ARGS
 #else
-                        test.beta = beta;
+                                beta
 #endif
-                        test.arm();
-                        const bool flip = tid < num_reads && test.ok(field, state[node * words + tid / 64], tid % 64);
+                            );
+                            if (flip) by_replica[node_row + tid] = cur ^ node_bit;
+                            const unsigned int mask = __ballot_sync(0xffffffffu, flip);
+                            if ((tid & 31) == 0) ballots[tid >> 5] = mask;
+                        }
+                    } else if (replicas == 256) {
+                        dense_weighted_tile_step<1>(
+                            node, N, replicas, num_reads, tid, J_row, h_node,
+                            row, by_replica, ballots, draw0, draw1,
+#ifdef QUIP_MSA_LANE_I32
+                            MSA_RUNG_TABLE, MSA_RUNG_ARGS
+#else
+                            beta
 #endif
-                        if (flip) by_replica[(size_t)(node / 32) * replicas + tid] ^= 1u << (node % 32);
-                        const unsigned int mask = __ballot_sync(0xffffffffu, flip);
-                        if ((tid & 31) == 0) ballots[tid / 32] = mask;
+                        );
+                    } else if (replicas == 512) {
+                        dense_weighted_tile_step<2>(
+                            node, N, replicas, num_reads, tid, J_row, h_node,
+                            row, by_replica, ballots, draw0, draw1,
+#ifdef QUIP_MSA_LANE_I32
+                            MSA_RUNG_TABLE, MSA_RUNG_ARGS
+#else
+                            beta
+#endif
+                        );
+                    } else {
+                        dense_weighted_tile_step<4>(
+                            node, N, replicas, num_reads, tid, J_row, h_node,
+                            row, by_replica, ballots, draw0, draw1,
+#ifdef QUIP_MSA_LANE_I32
+                            MSA_RUNG_TABLE, MSA_RUNG_ARGS
+#else
+                            beta
+#endif
+                        );
                     }
+#endif
                     __syncthreads();
                     if (tid < words) {
                         const u64 flip = (u64)ballots[tid * 2] | ((u64)ballots[tid * 2 + 1] << 32);
-                        state[node * words + tid] ^= flip;
+                        state[(size_t)node * words + tid] ^= flip;
                     }
                     __syncthreads();
                 }
@@ -1489,11 +2006,13 @@ extern "C" __global__ void cuda_msa_dense_self_feeding(
         if (!s_abort) {
             for (int r = tid; r < num_reads; r += blockDim.x) {
                 signed char* out = slot_samples + ((size_t)slot * num_reads + r) * max_packed_size;
+                const int rw = r >> 6;
+                const int rb = r & 63;
                 for (int b = 0; b < max_packed_size; ++b) {
                     unsigned int byte = 0;
                     for (int bit = 0; bit < 8; ++bit) {
                         const int node = b * 8 + bit;
-                        if (node < N) byte |= ((state[node * words + r / 64] >> (r % 64)) & 1ull) << bit;
+                        if (node < N) byte |= ((state[(size_t)node * words + rw] >> rb) & 1ull) << bit;
                     }
                     out[b] = (signed char)byte;
                 }

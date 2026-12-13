@@ -126,7 +126,7 @@ impl From<SampleError> for quip_solver_core::SampleError {
 /// - [`SampleError::ModelExceedsDeviceMemory`] if an msa session exceeds the
 ///   usable device memory read at open. Refused before device allocation.
 /// - [`SampleError::Unsupported`] if no path holds the coefficients exactly.
-///   MSA routes degrees above [`crate::capacity::MSA_MAX_DEGREE`] to dense storage.
+///   MSA routes by calibrated density and VRAM footprint.
 /// - [`SampleError::Cuda`] if opening the device or compiling its kernels failed.
 /// - [`SampleError::OutOfMemory`] if the driver could not allocate device
 ///   memory — transient VRAM pressure, rejected per-job.

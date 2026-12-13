@@ -556,6 +556,9 @@ pub struct CudaDevice {
     /// `cuda_msa_self_feeding` — persistent kernel, 1 block (1 SM) per
     /// nonce, 64 reads per replica word.
     pub(crate) msa: CudaFunction,
+    /// `cuda_msa_wide_self_feeding` — unit MSA variant with 25-plane counting
+    /// for topologies with max degree above 62.
+    pub(crate) msa_wide: CudaFunction,
     pub(crate) msa_dense: CudaFunction,
     pub(crate) last_storage: std::sync::Mutex<Option<capacity::Storage>>,
     /// Weighted storage/lane variants, available only on MSA opens.
@@ -564,6 +567,9 @@ pub struct CudaDevice {
     /// ceiling less the kernel's static members. `streaming` sizes msa
     /// sessions against it.
     pub(crate) msa_dynamic_shared_bytes: usize,
+    /// Dynamic shared memory floor for multi-nonce persistent MSA launches so
+    /// two 256-thread blocks cannot co-reside on one SM.
+    pub(crate) msa_one_block_shared_floor: u32,
     /// Hold at most this many spins in shared memory per msa block, spilling
     /// the rest to global memory. `None` uses the full opt-in budget. Tests
     /// and `bench run --msa-shared-spins` set it; the miner never does.
@@ -687,6 +693,10 @@ impl CudaDevice {
             CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
         )?)
         .map_err(|_| CudaError::Driver("CUDA reported negative opt-in shared memory".into()))?;
+        let shared_per_sm = usize::try_from(ctx.attribute(
+            CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+        )?)
+        .map_err(|_| CudaError::Driver("CUDA reported negative per-SM shared memory".into()))?;
         let threads_per_sm = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)?,
         )
@@ -741,7 +751,9 @@ impl CudaDevice {
         let sa = sa_mod.load_function("cuda_sa_self_feeding")?;
         let sa_wide = sa_wide_mod.load_function("cuda_sa_self_feeding")?;
         let msa = msa_mod.load_function("cuda_msa_self_feeding")?;
+        let msa_wide = msa_mod.load_function("cuda_msa_wide_self_feeding")?;
         let msa_dense = msa_mod.load_function("cuda_msa_dense_self_feeding")?;
+        configure_msa_shared_memory(&msa_wide, shared_per_block_optin)?;
         configure_msa_shared_memory(&msa_dense, shared_per_block_optin)?;
         let gibbs = gibbs_mod.load_function("cuda_gibbs_self_feeding")?;
         prefer_gibbs_l1(&gibbs)?;
@@ -751,6 +763,11 @@ impl CudaDevice {
             None
         };
         let msa_dynamic_shared_bytes = configure_msa_shared_memory(&msa, shared_per_block_optin)?;
+        let msa_one_block_shared_floor = u32::try_from(capacity::msa_one_block_shared_floor(
+            shared_per_sm,
+            msa_dynamic_shared_bytes,
+        ))
+        .map_err(|_| CudaError::Driver("MSA one-block shared floor exceeds u32".into()))?;
         if let Some(weighted) = &msa_weighted {
             configure_msa_shared_memory(&weighted.i32, shared_per_block_optin)?;
             configure_msa_shared_memory(&weighted.f32, shared_per_block_optin)?;
@@ -786,10 +803,12 @@ impl CudaDevice {
             gibbs_force_spill: false,
             gibbs_metropolis: false,
             msa,
+            msa_wide,
             msa_dense,
             last_storage: std::sync::Mutex::new(None),
             msa_weighted,
             msa_dynamic_shared_bytes,
+            msa_one_block_shared_floor,
             msa_shared_spins_cap: None,
             max_sms: max_sms.max(1),
             limits,

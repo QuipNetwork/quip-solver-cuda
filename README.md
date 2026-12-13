@@ -102,7 +102,7 @@ The local field bound is the largest of these sums.
 - **Gibbs:** uses i8 storage when absolute coefficients are at most 127 times the model's GCD step.
   Wider whole-milli coefficients use i32 storage and field arithmetic.
   The wide path accepts local fields up to 536,870,911 milli.
-- **MSA:** uses sparse storage through degree 62 and dense storage for higher degrees.
+- **MSA:** chooses sparse or dense storage by calibrated edge density and memory footprint, with sparse support past degree 62 on both unit and weighted models.
   Models with `h` in {-1, 0, 1} and `J` in {-1, 1} use the unit-weight kernel.
   Other models use the weighted kernel at the model's GCD step.
   Its local field bound is 16,777,215 times that step, or 16,777,215 milli at scale 1.
@@ -110,8 +110,8 @@ The local field bound is the largest of these sums.
   It has an F32 lane and an I32 lane. The solver selects the lane from the color classes of the topology and the read count.
   It selects F32 when the largest color class times the count of 64-read words is at most 4, and I32 for each larger model.
   The integer accept decision of I32 is the same on every GPU model. The decision of F32 is not required to be.
-  A job gets the reads it asks for in whole 64-read words, up to 1,024. Dense storage stays at the default read count of the device.
-  See the [weighted lane measurements](docs/benchmarks/2026-10-msa-weighted-lanes.md) and the [dense-model measurements](docs/benchmarks/2026-11-msa-weighted-dense.md).
+  Both sparse and dense storage serve jobs up to 1,024 reads in power-of-two 64-read words (1 to 16 words).
+  See the [weighted lane](docs/benchmarks/2026-10-msa-weighted-lanes.md) and [dense-model](docs/benchmarks/2026-11-msa-weighted-dense.md) measurements, plus the [spillover expansion](docs/benchmarks/2026-12-msa-spillover-parity.md) report.
 
 The unit mining paths pass the timing and energy checks against `main` at `8826ca3` on the RTX A4000.
 See the [base and branch comparison](docs/benchmarks/2026-10-exact-coefficients-corpus.md) for per-binary results and evidence.
@@ -199,7 +199,7 @@ The unit kernel uses couplings and fields by sign. Consensus problems have
 `J` in {-1, 1} and `h` in {-1, 0, 1}, which it represents exactly.
 Other supported whole-milli models use the weighted kernel at their own scale.
 The miner refuses any model that exceeds the coefficient or local field bounds.
-The CUDA MSA solver uses dense storage for spins with more than 62 neighbors.
+Unit models past degree 62 run the wide bit-sliced sparse kernel unless dense storage is faster or smaller in device memory.
 
 The first K spins live in shared memory. To get K, subtract 8720 bytes from the opt-in shared memory per block.
 Divide by 8 times the number of replica words. At 128 reads, two words use 16 bytes per spin.

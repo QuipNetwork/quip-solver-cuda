@@ -255,8 +255,34 @@ pub fn footprint(
     }
 }
 
-/// Storage selected for a model. MSA uses dense storage above degree 62.
-/// SA and Gibbs choose the smaller footprint.
+/// Minimum node count for MSA dense speed-crossover routing. Measured on an
+/// idle RTX A4000 at 64 and 128 reads: at `N = 32`, dense beats sparse across
+/// all four precisions (`1.18x`–`9.05x`), while at `N <= 20` weighted sparse
+/// beats dense.
+pub const MSA_DENSE_MIN_NODES: usize = 32;
+
+/// Largest node count whose dense `N * N` matrix index fits `i32::MAX`.
+const MSA_DENSE_MAX_NODES: usize = 46_340;
+
+/// Minimum graph density before MSA switches to dense storage on a VRAM
+/// footprint comparison alone.
+const MIN_DENSE_FOOTPRINT_DENSITY: f64 = 0.05;
+
+/// Graph density (`2 * couplers / (N * (N - 1))`) above which dense MSA beats
+/// sparse MSA at full load on an RTX A4000 (`N = 4,000`, 128 reads, 48 SMs).
+#[must_use]
+pub const fn msa_dense_speed_crossover(precision: Precision) -> f64 {
+    match precision {
+        Precision::Binary => 0.19,
+        Precision::Float32 => 0.22,
+        Precision::Int32 => 0.25,
+        Precision::Int8 => 0.28,
+    }
+}
+
+/// Storage selected for a model. MSA routes by graph density and VRAM
+/// footprint (`2 <= nodes <= 46_340`). SA and Gibbs choose the smaller
+/// footprint.
 #[must_use]
 pub fn route_storage(
     kernel: KernelKind,
@@ -267,7 +293,27 @@ pub fn route_storage(
     limits: &DeviceLimits,
 ) -> Storage {
     match kernel {
-        KernelKind::Msa if shape.max_degree > MSA_MAX_DEGREE => Storage::Dense,
+        KernelKind::Msa => {
+            if shape.nodes < 2 || shape.nodes > MSA_DENSE_MAX_NODES {
+                return Storage::Sparse;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let max_pairs = (shape.nodes as f64) * ((shape.nodes - 1) as f64) * 0.5;
+            #[allow(clippy::cast_precision_loss)]
+            let density = (shape.couplers as f64) / max_pairs;
+            if shape.nodes >= MSA_DENSE_MIN_NODES && density >= msa_dense_speed_crossover(precision)
+            {
+                return Storage::Dense;
+            }
+            if density >= MIN_DENSE_FOOTPRINT_DENSITY {
+                let dense = msa_footprint(shape, precision, Storage::Dense, reads, betas, limits);
+                let sparse = msa_footprint(shape, precision, Storage::Sparse, reads, betas, limits);
+                if dense.total() <= sparse.total() {
+                    return Storage::Dense;
+                }
+            }
+            Storage::Sparse
+        }
         KernelKind::Sa | KernelKind::Gibbs => {
             let dense = footprint(
                 kernel,
@@ -293,7 +339,6 @@ pub fn route_storage(
                 Storage::Sparse
             }
         }
-        KernelKind::Msa => Storage::Sparse,
     }
 }
 
@@ -357,7 +402,7 @@ pub(crate) fn msa_footprint_with_shared_cap(
         }
         let n = shape.nodes;
         let reads = reads.max(1);
-        let words = reads.div_ceil(MSA_LANES);
+        let words = msa_words(reads);
         let per_instance = n
             .saturating_mul(n)
             .max(1)
@@ -652,8 +697,8 @@ pub const MSA_MAX_READS: usize = MSA_LANES * MSA_REPLICA_WORDS;
 pub const MSA_SESSION_MAX_WORDS: usize = 16;
 
 /// Most reads one msa job gets: [`MSA_SESSION_MAX_WORDS`] words. A job runs
-/// the count it asks for in whole words, where the session footprint fits the
-/// device. Dense storage stays at [`msa_device_reads`].
+/// the count it asks for in whole power-of-two words on both sparse and dense
+/// storage, where the session footprint fits the device.
 pub const MSA_JOB_MAX_READS: usize = MSA_LANES * MSA_SESSION_MAX_WORDS;
 
 /// 64-lane replica words per spin that hold `reads` reads: a power of two,
@@ -690,11 +735,14 @@ pub fn msa_weighted_lane(largest_class: usize, reads: usize) -> MsaLane {
 /// launch as the block size.
 pub const MSA_THREADS_PER_NONCE: u32 = 256;
 
-/// Neighbours per spin the msa kernel counts (`MSA_MAX_DEG` in
-/// `kernels/msa.cu`), 20 per pass. With the field bond the count reaches 63,
-/// the most the kernel's six bit planes hold, and the same ceiling as
-/// `quip-cpu-msa`. Denser topologies use dense storage.
+/// Neighbours per spin the msa fast 6-plane path counts (`MSA_MAX_DEG` in
+/// `kernels/msa.cu`), 20 per pass. Spins above this use the wide 25-plane path
+/// up to [`MSA_UNIT_MAX_DEGREE`].
 pub const MSA_MAX_DEGREE: usize = 62;
+
+/// Most neighbours per spin the sparse Binary MSA wide counter handles
+/// (`2^24 - 2`, matching the weighted kernel's `2^24 - 1` local-field ceiling).
+pub const MSA_UNIT_MAX_DEGREE: usize = (1 << 24) - 2;
 
 /// Static `__shared__` members of the msa kernel: `s_active_slot` and
 /// `s_abort`, one `int` each (8 bytes of variables). The compiled function
@@ -717,6 +765,30 @@ pub const MSA_FIXED_SHARED_BYTES: usize = 8192 + 64 * 8;
 #[must_use]
 pub fn msa_dynamic_shared_bytes(shared_bytes_per_block_optin: usize) -> usize {
     shared_bytes_per_block_optin.saturating_sub(MSA_STATIC_SHARED_BYTES)
+}
+
+/// Minimum dynamic shared memory bytes that prevents two persistent MSA blocks
+/// from co-residing on one SM.
+///
+/// The unified weighted sparse MSA kernel uses ~118 registers per thread
+/// (`30,208` per 256-thread block), below the 32,768 half-SM register boundary
+/// on `sm_86`+. When a small or 64-read model also uses at most half the SM's
+/// shared memory, CUDA's block scheduler can place two persistent blocks on
+/// one SM while leaving another SM idle, cutting full-load 48-nonce throughput
+/// by ~22-24%. Requesting just over half the SM's shared memory (capped at the
+/// block opt-in dynamic ceiling) pins every multi-nonce persistent MSA launch
+/// to at most one block per SM.
+#[must_use]
+pub const fn msa_one_block_shared_floor(
+    shared_bytes_per_sm: usize,
+    dynamic_shared_bytes: usize,
+) -> usize {
+    let floor = (shared_bytes_per_sm / 2).saturating_add(256);
+    if floor < dynamic_shared_bytes {
+        floor
+    } else {
+        dynamic_shared_bytes
+    }
 }
 
 /// Bytes of dynamic shared memory an msa session needs for `nodes` spins at
@@ -855,47 +927,50 @@ pub fn msa_max_model(
     reads: usize,
     limits: &DeviceLimits,
 ) -> ModelShape {
-    // Select storage for the topology family before searching its node count.
-    // Complete-model capacity keeps dense storage even at small memory budgets.
-    let storage = route_storage(
-        KernelKind::Msa,
-        conn.shape(usize::MAX),
-        precision,
-        reads,
-        MSA_DEFAULT_BETAS,
-        limits,
-    );
-    let mut high = if storage == Storage::Dense {
+    let words = msa_words(reads);
+    let sparse_ceiling = ((i32::MAX as usize - MSA_THREADS_PER_NONCE as usize) / words)
+        .min(i32::MAX as usize - 8191);
+    let mut high = match conn {
         // Dense row-major matrix indices are signed 32-bit integers.
-        46_340
-    } else {
-        let words = reads
-            .max(1)
-            .div_ceil(MSA_LANES)
-            .checked_next_power_of_two()
-            .unwrap_or(usize::MAX);
-        let ceiling = ((i32::MAX as usize - MSA_THREADS_PER_NONCE as usize) / words)
-            .min(i32::MAX as usize - 8191);
-        match conn {
-            Connectivity::Degree(0) => ceiling,
-            Connectivity::Degree(d) => ceiling.min((i32::MAX as usize - 20) / d),
-            Connectivity::Complete => unreachable!(),
-        }
+        Connectivity::Complete => MSA_DENSE_MAX_NODES,
+        Connectivity::Degree(0) => sparse_ceiling,
+        Connectivity::Degree(d) => sparse_ceiling.min((i32::MAX as usize - 20) / d),
     };
-    let mut low = 0;
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        if msa_footprint(
-            conn.shape(mid),
+    let at = |n| {
+        let shape = conn.shape(n);
+        let storage = route_storage(
+            KernelKind::Msa,
+            shape,
             precision,
-            storage,
             reads,
             MSA_DEFAULT_BETAS,
             limits,
-        )
-        .total()
-            <= limits.usable_bytes()
-        {
+        );
+        msa_footprint(shape, precision, storage, reads, MSA_DEFAULT_BETAS, limits).total()
+    };
+    // For fixed degree d > 0, footprint drops when N crosses out of the dense
+    // density band into sparse storage. Search the sparse suffix first, matching
+    // SA's search past its local frame drop.
+    let mut low = 0;
+    if let Connectivity::Degree(d) = conn {
+        if d > 0 {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let first_sparse =
+                ((d as f64 / msa_dense_speed_crossover(precision)).ceil() as usize + 2).max(d + 1);
+            if first_sparse <= high && at(first_sparse) <= limits.usable_bytes() {
+                low = first_sparse;
+            } else {
+                high = high.min(first_sparse.saturating_sub(1));
+            }
+        }
+    }
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if at(mid) <= limits.usable_bytes() {
             low = mid;
         } else {
             high = mid - 1;
@@ -1421,14 +1496,7 @@ mod tests {
             &limits,
         );
         assert_eq!(model.nodes, 32);
-        let storage = route_storage(
-            KernelKind::Msa,
-            Connectivity::Complete.shape(usize::MAX),
-            Precision::Binary,
-            128,
-            64,
-            &limits,
-        );
+        let storage = route_storage(KernelKind::Msa, model, Precision::Binary, 128, 64, &limits);
         assert_eq!(storage, Storage::Dense);
         let cells = crate::probe::probe(KernelKind::Msa, &limits, 128);
         let cell = cells
@@ -1509,20 +1577,58 @@ mod tests {
     }
 
     #[test]
-    fn msa_routes_by_degree() {
+    fn msa_routes_by_density_and_footprint() {
         let limits = a4000_limits();
-        let at = |d| {
-            route_storage(
-                KernelKind::Msa,
-                Connectivity::Degree(d).shape(10_000),
-                Precision::Binary,
-                128,
-                64,
-                &limits,
-            )
+        let at =
+            |shape, precision| route_storage(KernelKind::Msa, shape, precision, 128, 64, &limits);
+        // Sparse low-density graphs past degree 62 stay on sparse storage.
+        for d in [62, 63, 128, 256] {
+            assert_eq!(
+                at(Connectivity::Degree(d).shape(10_000), Precision::Binary),
+                Storage::Sparse,
+                "10k deg {d} should stay sparse"
+            );
+        }
+        // Hub-heavy sparse graph (20,000 nodes, degree-200 hub, density ~0.0001) stays sparse.
+        let hub = ModelShape {
+            nodes: 20_000,
+            couplers: 20_000,
+            max_degree: 200,
         };
-        assert_eq!(at(62), Storage::Sparse);
-        assert_eq!(at(63), Storage::Dense);
+        for prec in [
+            Precision::Binary,
+            Precision::Int8,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            assert_eq!(at(hub, prec), Storage::Sparse, "hub {prec:?}");
+        }
+        // High-density graph above the calibrated speed crossover routes to dense.
+        for prec in [
+            Precision::Binary,
+            Precision::Int8,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            assert_eq!(
+                at(Connectivity::Degree(2_500).shape(5_000), prec),
+                Storage::Dense,
+                "5k deg 2500 {prec:?}"
+            );
+        }
+        // Complete graphs at N >= 32 route to dense; synthetic N > 46_340 never routes dense.
+        assert_eq!(
+            at(Connectivity::Complete.shape(32), Precision::Binary),
+            Storage::Dense
+        );
+        assert_eq!(
+            at(Connectivity::Complete.shape(128), Precision::Float32),
+            Storage::Dense
+        );
+        assert_eq!(
+            at(Connectivity::Complete.shape(50_000), Precision::Binary),
+            Storage::Sparse
+        );
     }
 
     #[test]
@@ -1953,6 +2059,22 @@ mod tests {
     #[test]
     fn msa_shared_spins_at_one_word_doubles_the_turing_ceiling() {
         assert_eq!(msa_shared_spins(msa_dynamic_shared_bytes(65_536), 1), 7102);
+    }
+
+    #[test]
+    fn msa_one_block_shared_floor_blocks_two_blocks_per_sm() {
+        for (sm_max, optin) in [
+            (65_536usize, 65_536usize), // Turing sm_75
+            (98_304, 98_304),           // Volta sm_70
+            (102_400, 101_376),         // Ampere/Ada/Blackwell sm_86/89/120/121
+            (167_936, 166_912),         // Ampere sm_80
+            (233_472, 232_448),         // Hopper/Blackwell sm_90/100
+        ] {
+            let dyn_max = msa_dynamic_shared_bytes(optin);
+            let floor = msa_one_block_shared_floor(sm_max, dyn_max);
+            assert!(floor <= dyn_max);
+            assert!(2 * (floor + MSA_STATIC_SHARED_BYTES) > sm_max);
+        }
     }
 
     #[test]

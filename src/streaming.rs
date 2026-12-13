@@ -505,6 +505,9 @@ struct MsaState {
     d_spill: CudaSlice<u64>,
     /// Spins held in shared memory (`k_shared` in the kernel).
     shared_spins: i32,
+    /// True when the topology has any spin with degree > `MSA_MAX_DEGREE` (62),
+    /// selecting `cuda_msa_wide_self_feeding` on the unit path.
+    use_wide: bool,
 }
 
 /// Spin layout of an msa session: replica words per spin, and how many spins
@@ -738,21 +741,9 @@ fn session_shape_and_storage(
     };
     let mut storage = forced
         .unwrap_or_else(|| capacity::route_storage(kernel, shape, precision, reads, betas, limits));
-    // Only automatic dense SA/Gibbs candidates can change storage on repeats.
-    if forced.is_none()
-        && kernel != KernelKind::Msa
-        && storage == capacity::Storage::Dense
-        && has_repeated_pairs(graph)?
-    {
+    // Automatic dense candidates fall back to sparse on repeated coupler pairs.
+    if forced.is_none() && storage == capacity::Storage::Dense && has_repeated_pairs(graph)? {
         storage = capacity::Storage::Sparse;
-    }
-    // The dense kernel runs one thread for each replica and is measured to
-    // the device's default read count only.
-    let dense_reads = capacity::msa_device_reads(limits);
-    if kernel == KernelKind::Msa && storage == capacity::Storage::Dense && reads > dense_reads {
-        return Err(SampleError::Unsupported(format!(
-            "msa: {reads} reads exceed the {dense_reads} of dense storage"
-        )));
     }
     Ok((shape, storage))
 }
@@ -795,9 +786,8 @@ fn session_topology(
         .checked_mul(n)
         .ok_or_else(|| SampleError::Unsupported("dense matrix size overflow".into()))?;
     to_kernel_i32("dense matrix elements", nnz)?;
-    // Automatic dense SA/Gibbs routes already passed the pair scan.
-    let mut seen =
-        (kernel == KernelKind::Msa || forced.is_some()).then(|| vec![0u8; nnz.div_ceil(8)]);
+    // Automatic dense routes already passed the pair scan.
+    let mut seen = forced.is_some().then(|| vec![0u8; nnz.div_ceil(8)]);
     let mut edge_pos = Vec::with_capacity(graph.edges.len());
     for &(u, v) in graph.edges.iter() {
         if u >= n || v >= n {
@@ -847,19 +837,19 @@ fn build_msa_dense_state(
     betas: usize,
     arithmetic: SessionArithmetic,
 ) -> Result<AlgoState, SampleError> {
-    let words = reads.div_ceil(capacity::MSA_LANES);
+    let words = capacity::msa_words(reads);
     let path = arithmetic.coefficients.path;
     let lane = arithmetic.msa_lane.unwrap_or(DEFAULT_MSA_LANE);
     let integer_tables = path != CoefficientPath::Int8 && lane == MsaLane::I32;
     let shared_bytes = if path == CoefficientPath::Int8 {
-        (n.div_ceil(32) * 2 + 4) * 4
+        (n.div_ceil(32) * 2 + 256 + 32) * 4
     } else {
-        let coef_bytes = if path == CoefficientPath::WeightedInt8 {
-            1
-        } else {
-            4
-        };
-        256 * coef_bytes + 16
+        (256 + 256 + 32) * 4
+            + if integer_tables {
+                capacity::MSA_FIXED_SHARED_BYTES
+            } else {
+                0
+            }
     };
     Ok(AlgoState::MsaDense {
         words: to_kernel_i32("dense replica words", words)?,
@@ -897,10 +887,10 @@ fn build_msa_state(
     num_nonces: usize,
 ) -> Result<MsaState, SampleError> {
     let max_deg = topology.max_degree();
-    if max_deg > capacity::MSA_MAX_DEGREE {
+    if max_deg > capacity::MSA_UNIT_MAX_DEGREE {
         return Err(SampleError::Unsupported(format!(
             "msa: topology max degree {max_deg} exceeds the kernel's {}-neighbour budget",
-            capacity::MSA_MAX_DEGREE
+            capacity::MSA_UNIT_MAX_DEGREE
         )));
     }
     let layout = msa_layout(device, topology.n, reads_per_nonce);
@@ -947,6 +937,7 @@ fn build_msa_state(
         shared_bytes,
         d_spill: stream.alloc_zeros::<u64>(spill_words.max(1))?,
         shared_spins: to_kernel_i32("shared_spins", layout.shared_spins)?,
+        use_wide: max_deg > capacity::MSA_MAX_DEGREE,
     })
 }
 
@@ -1601,9 +1592,11 @@ impl<'a> SelfFeedingSession<'a> {
         // num_betas, num_betas and NEGLOG_LEN entries. Coefficients match the
         // selected module. The builder allocates three matrix/output slots,
         // N * words spin words and ceil(N/32) * words * 64 transposed words
-        // per nonce. Reads are clamped to 128. Each block uses 256 threads and
-        // shared memory for packed rows or a coefficient tile and four ballots.
-        // Drop joins the kernel before any buffer is released.
+        // per nonce, with power-of-two words up to 16 (1,024 reads). Each block
+        // uses 256 threads and dynamic shared memory for packed rows or a
+        // coefficient tile, 256 reduction partials, 32 ballots, and an optional
+        // per-rung threshold table on integer weighted lanes. Drop joins the
+        // kernel before any buffer is released.
         unsafe {
             b.launch(cfg)?;
         }
@@ -1629,6 +1622,7 @@ impl<'a> SelfFeedingSession<'a> {
             words,
             d_spill,
             shared_spins,
+            use_wide,
             ..
         } = msa;
         let SlotCoefficients::Int8 { d_j, d_h, .. } = &self.coefs else {
@@ -1637,7 +1631,12 @@ impl<'a> SelfFeedingSession<'a> {
             ));
         };
         let dims = &self.dims;
-        let mut b = self.stream_compute.launch_builder(&self.device.msa);
+        let function = if *use_wide {
+            &self.device.msa_wide
+        } else {
+            &self.device.msa
+        };
+        let mut b = self.stream_compute.launch_builder(function);
         b.arg(&self.d_row_ptr);
         b.arg(&self.d_col_ind);
         b.arg(d_color_starts);
@@ -2016,10 +2015,19 @@ impl<'a> SelfFeedingSession<'a> {
                 "grid size {blocks} blocks does not fit the CUDA launch ABI"
             ))
         })?;
+        let mut shared_mem_bytes = self.algo_state.shared_mem_bytes();
+        if active_nonces > 1
+            && matches!(
+                self.algo_state,
+                AlgoState::Msa(_) | AlgoState::MsaWeighted { .. }
+            )
+        {
+            shared_mem_bytes = shared_mem_bytes.max(self.device.msa_one_block_shared_floor);
+        }
         let cfg = LaunchConfig {
             grid_dim: (num_blocks, 1, 1),
             block_dim: (limits.threads_per_block, 1, 1),
-            shared_mem_bytes: self.algo_state.shared_mem_bytes(),
+            shared_mem_bytes,
         };
         // The kernels step from one slot's ladder to the next by this count.
         let num_betas = to_kernel_i32("num_betas", self.ladders.num_betas)?;
@@ -2291,7 +2299,7 @@ pub(crate) fn bench_plan(
 ///   permanent for this session — the ceiling is fixed at open, so the
 ///   caller should reject the job rather than retry it.
 /// - [`SampleError::Unsupported`] if no exact coefficient path can run this graph.
-///   MSA routes degrees above `capacity::MSA_MAX_DEGREE` to dense storage.
+///   MSA routes by calibrated density and VRAM footprint. SA and Gibbs route by memory footprint.
 /// - [`SampleError::Cuda`] or [`SampleError::Driver`] for a CUDA driver
 ///   fault at any stage: creating the session's streams and device buffers,
 ///   uploading the beta schedule or the job's `h`/`J`, launching the kernel,
@@ -3860,7 +3868,7 @@ mod tests {
     }
 
     #[test]
-    fn pair_scan_skips_msa_dense_admission() {
+    fn pair_scan_falls_back_to_sparse_for_msa_dense_duplicates() {
         let n = 64;
         let mut edges = Vec::new();
         for u in 0..n {
@@ -3868,10 +3876,13 @@ mod tests {
                 edges.push((u, v));
             }
         }
-        // MSA leaves duplicate refusal to the dense builder.
+        // Automatic dense MSA falls back to sparse on repeated pairs; forced dense keeps Dense.
         edges.push((1, 0));
         let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
-        for forced in [None, Some(capacity::Storage::Dense)] {
+        for (forced, expected, scans) in [
+            (None, capacity::Storage::Sparse, 1),
+            (Some(capacity::Storage::Dense), capacity::Storage::Dense, 0),
+        ] {
             PAIR_SCAN_COUNT.set(0);
             let (_, storage) = session_shape_and_storage(
                 &routing_limits(),
@@ -3883,21 +3894,25 @@ mod tests {
                 capacity::Precision::Binary,
             )
             .unwrap();
-            assert_eq!(storage, capacity::Storage::Dense);
-            assert_eq!(PAIR_SCAN_COUNT.get(), 0);
+            assert_eq!(storage, expected);
+            assert_eq!(PAIR_SCAN_COUNT.get(), scans);
         }
     }
 
     #[test]
     fn pair_scan_only_refines_automatic_dense_candidates() {
-        for kernel in [KernelKind::Sa, KernelKind::Gibbs] {
+        for (kernel, n, reads) in [
+            (KernelKind::Sa, 20usize, 256usize),
+            (KernelKind::Gibbs, 20, 256),
+            (KernelKind::Msa, 32, 128),
+        ] {
             for edges in [vec![(0, 1)], vec![(0, 1), (0, 1)], vec![(0, 1), (1, 0)]] {
                 let repeated = edges.len() == 2;
-                let mut complete: Vec<_> = (0..20)
-                    .flat_map(|u| (u + 1..20).map(move |v| (u, v)))
+                let mut complete: Vec<_> = (0..n)
+                    .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
                     .collect();
                 complete.extend(edges.into_iter().skip(1));
-                let graph = IsingGraph::new(vec![0.0; 20], vec![1.0; complete.len()], complete);
+                let graph = IsingGraph::new(vec![0.0; n], vec![1.0; complete.len()], complete);
                 for forced in [
                     None,
                     Some(capacity::Storage::Sparse),
@@ -3909,7 +3924,7 @@ mod tests {
                         kernel,
                         &graph,
                         forced,
-                        256,
+                        reads,
                         64,
                         capacity::Precision::Binary,
                     )
@@ -3919,7 +3934,7 @@ mod tests {
                             kernel,
                             shape,
                             capacity::Precision::Binary,
-                            256,
+                            reads,
                             64,
                             &routing_limits(),
                         ),
