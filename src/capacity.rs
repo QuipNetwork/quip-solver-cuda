@@ -767,6 +767,30 @@ pub fn msa_dynamic_shared_bytes(shared_bytes_per_block_optin: usize) -> usize {
     shared_bytes_per_block_optin.saturating_sub(MSA_STATIC_SHARED_BYTES)
 }
 
+/// Minimum dynamic shared memory bytes that prevents two persistent MSA blocks
+/// from co-residing on one SM.
+///
+/// The unified weighted sparse MSA kernel uses ~118 registers per thread
+/// (`30,208` per 256-thread block), below the 32,768 half-SM register boundary
+/// on `sm_86`+. When a small or 64-read model also uses at most half the SM's
+/// shared memory, CUDA's block scheduler can place two persistent blocks on
+/// one SM while leaving another SM idle, cutting full-load 48-nonce throughput
+/// by ~22-24%. Requesting just over half the SM's shared memory (capped at the
+/// block opt-in dynamic ceiling) pins every multi-nonce persistent MSA launch
+/// to at most one block per SM.
+#[must_use]
+pub const fn msa_one_block_shared_floor(
+    shared_bytes_per_sm: usize,
+    dynamic_shared_bytes: usize,
+) -> usize {
+    let floor = (shared_bytes_per_sm / 2).saturating_add(256);
+    if floor < dynamic_shared_bytes {
+        floor
+    } else {
+        dynamic_shared_bytes
+    }
+}
+
 /// Bytes of dynamic shared memory an msa session needs for `nodes` spins at
 /// `words` replica words each.
 #[must_use]
@@ -2035,6 +2059,22 @@ mod tests {
     #[test]
     fn msa_shared_spins_at_one_word_doubles_the_turing_ceiling() {
         assert_eq!(msa_shared_spins(msa_dynamic_shared_bytes(65_536), 1), 7102);
+    }
+
+    #[test]
+    fn msa_one_block_shared_floor_blocks_two_blocks_per_sm() {
+        for (sm_max, optin) in [
+            (65_536usize, 65_536usize), // Turing sm_75
+            (98_304, 98_304),           // Volta sm_70
+            (102_400, 101_376),         // Ampere/Ada/Blackwell sm_86/89/120/121
+            (167_936, 166_912),         // Ampere sm_80
+            (233_472, 232_448),         // Hopper/Blackwell sm_90/100
+        ] {
+            let dyn_max = msa_dynamic_shared_bytes(optin);
+            let floor = msa_one_block_shared_floor(sm_max, dyn_max);
+            assert!(floor <= dyn_max);
+            assert!(2 * (floor + MSA_STATIC_SHARED_BYTES) > sm_max);
+        }
     }
 
     #[test]

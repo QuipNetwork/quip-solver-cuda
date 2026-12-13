@@ -2015,10 +2015,19 @@ impl<'a> SelfFeedingSession<'a> {
                 "grid size {blocks} blocks does not fit the CUDA launch ABI"
             ))
         })?;
+        let mut shared_mem_bytes = self.algo_state.shared_mem_bytes();
+        if active_nonces > 1
+            && matches!(
+                self.algo_state,
+                AlgoState::Msa(_) | AlgoState::MsaWeighted { .. }
+            )
+        {
+            shared_mem_bytes = shared_mem_bytes.max(self.device.msa_one_block_shared_floor);
+        }
         let cfg = LaunchConfig {
             grid_dim: (num_blocks, 1, 1),
             block_dim: (limits.threads_per_block, 1, 1),
-            shared_mem_bytes: self.algo_state.shared_mem_bytes(),
+            shared_mem_bytes,
         };
         // The kernels step from one slot's ladder to the next by this count.
         let num_betas = to_kernel_i32("num_betas", self.ladders.num_betas)?;

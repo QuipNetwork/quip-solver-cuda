@@ -567,6 +567,9 @@ pub struct CudaDevice {
     /// ceiling less the kernel's static members. `streaming` sizes msa
     /// sessions against it.
     pub(crate) msa_dynamic_shared_bytes: usize,
+    /// Dynamic shared memory floor for multi-nonce persistent MSA launches so
+    /// two 256-thread blocks cannot co-reside on one SM.
+    pub(crate) msa_one_block_shared_floor: u32,
     /// Hold at most this many spins in shared memory per msa block, spilling
     /// the rest to global memory. `None` uses the full opt-in budget. Tests
     /// and `bench run --msa-shared-spins` set it; the miner never does.
@@ -690,6 +693,10 @@ impl CudaDevice {
             CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
         )?)
         .map_err(|_| CudaError::Driver("CUDA reported negative opt-in shared memory".into()))?;
+        let shared_per_sm = usize::try_from(ctx.attribute(
+            CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+        )?)
+        .map_err(|_| CudaError::Driver("CUDA reported negative per-SM shared memory".into()))?;
         let threads_per_sm = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)?,
         )
@@ -756,6 +763,11 @@ impl CudaDevice {
             None
         };
         let msa_dynamic_shared_bytes = configure_msa_shared_memory(&msa, shared_per_block_optin)?;
+        let msa_one_block_shared_floor = u32::try_from(capacity::msa_one_block_shared_floor(
+            shared_per_sm,
+            msa_dynamic_shared_bytes,
+        ))
+        .map_err(|_| CudaError::Driver("MSA one-block shared floor exceeds u32".into()))?;
         if let Some(weighted) = &msa_weighted {
             configure_msa_shared_memory(&weighted.i32, shared_per_block_optin)?;
             configure_msa_shared_memory(&weighted.f32, shared_per_block_optin)?;
@@ -796,6 +808,7 @@ impl CudaDevice {
             last_storage: std::sync::Mutex::new(None),
             msa_weighted,
             msa_dynamic_shared_bytes,
+            msa_one_block_shared_floor,
             msa_shared_spins_cap: None,
             max_sms: max_sms.max(1),
             limits,
