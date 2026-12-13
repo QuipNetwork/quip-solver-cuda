@@ -741,12 +741,8 @@ fn session_shape_and_storage(
     };
     let mut storage = forced
         .unwrap_or_else(|| capacity::route_storage(kernel, shape, precision, reads, betas, limits));
-    // Only automatic dense SA/Gibbs candidates can change storage on repeats.
-    if forced.is_none()
-        && kernel != KernelKind::Msa
-        && storage == capacity::Storage::Dense
-        && has_repeated_pairs(graph)?
-    {
+    // Automatic dense candidates fall back to sparse on repeated coupler pairs.
+    if forced.is_none() && storage == capacity::Storage::Dense && has_repeated_pairs(graph)? {
         storage = capacity::Storage::Sparse;
     }
     Ok((shape, storage))
@@ -790,9 +786,8 @@ fn session_topology(
         .checked_mul(n)
         .ok_or_else(|| SampleError::Unsupported("dense matrix size overflow".into()))?;
     to_kernel_i32("dense matrix elements", nnz)?;
-    // Automatic dense SA/Gibbs routes already passed the pair scan.
-    let mut seen =
-        (kernel == KernelKind::Msa || forced.is_some()).then(|| vec![0u8; nnz.div_ceil(8)]);
+    // Automatic dense routes already passed the pair scan.
+    let mut seen = forced.is_some().then(|| vec![0u8; nnz.div_ceil(8)]);
     let mut edge_pos = Vec::with_capacity(graph.edges.len());
     for &(u, v) in graph.edges.iter() {
         if u >= n || v >= n {
@@ -2295,7 +2290,7 @@ pub(crate) fn bench_plan(
 ///   permanent for this session — the ceiling is fixed at open, so the
 ///   caller should reject the job rather than retry it.
 /// - [`SampleError::Unsupported`] if no exact coefficient path can run this graph.
-///   MSA routes degrees above `capacity::MSA_MAX_DEGREE` to dense storage.
+///   MSA routes by calibrated density and VRAM footprint. SA and Gibbs route by memory footprint.
 /// - [`SampleError::Cuda`] or [`SampleError::Driver`] for a CUDA driver
 ///   fault at any stage: creating the session's streams and device buffers,
 ///   uploading the beta schedule or the job's `h`/`J`, launching the kernel,
@@ -3864,7 +3859,7 @@ mod tests {
     }
 
     #[test]
-    fn pair_scan_skips_msa_dense_admission() {
+    fn pair_scan_falls_back_to_sparse_for_msa_dense_duplicates() {
         let n = 64;
         let mut edges = Vec::new();
         for u in 0..n {
@@ -3872,10 +3867,13 @@ mod tests {
                 edges.push((u, v));
             }
         }
-        // MSA leaves duplicate refusal to the dense builder.
+        // Automatic dense MSA falls back to sparse on repeated pairs; forced dense keeps Dense.
         edges.push((1, 0));
         let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
-        for forced in [None, Some(capacity::Storage::Dense)] {
+        for (forced, expected, scans) in [
+            (None, capacity::Storage::Sparse, 1),
+            (Some(capacity::Storage::Dense), capacity::Storage::Dense, 0),
+        ] {
             PAIR_SCAN_COUNT.set(0);
             let (_, storage) = session_shape_and_storage(
                 &routing_limits(),
@@ -3887,21 +3885,25 @@ mod tests {
                 capacity::Precision::Binary,
             )
             .unwrap();
-            assert_eq!(storage, capacity::Storage::Dense);
-            assert_eq!(PAIR_SCAN_COUNT.get(), 0);
+            assert_eq!(storage, expected);
+            assert_eq!(PAIR_SCAN_COUNT.get(), scans);
         }
     }
 
     #[test]
     fn pair_scan_only_refines_automatic_dense_candidates() {
-        for kernel in [KernelKind::Sa, KernelKind::Gibbs] {
+        for (kernel, n, reads) in [
+            (KernelKind::Sa, 20usize, 256usize),
+            (KernelKind::Gibbs, 20, 256),
+            (KernelKind::Msa, 32, 128),
+        ] {
             for edges in [vec![(0, 1)], vec![(0, 1), (0, 1)], vec![(0, 1), (1, 0)]] {
                 let repeated = edges.len() == 2;
-                let mut complete: Vec<_> = (0..20)
-                    .flat_map(|u| (u + 1..20).map(move |v| (u, v)))
+                let mut complete: Vec<_> = (0..n)
+                    .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
                     .collect();
                 complete.extend(edges.into_iter().skip(1));
-                let graph = IsingGraph::new(vec![0.0; 20], vec![1.0; complete.len()], complete);
+                let graph = IsingGraph::new(vec![0.0; n], vec![1.0; complete.len()], complete);
                 for forced in [
                     None,
                     Some(capacity::Storage::Sparse),
@@ -3913,7 +3915,7 @@ mod tests {
                         kernel,
                         &graph,
                         forced,
-                        256,
+                        reads,
                         64,
                         capacity::Precision::Binary,
                     )
@@ -3923,7 +3925,7 @@ mod tests {
                             kernel,
                             shape,
                             capacity::Precision::Binary,
-                            256,
+                            reads,
                             64,
                             &routing_limits(),
                         ),

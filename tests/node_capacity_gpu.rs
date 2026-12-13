@@ -74,8 +74,9 @@ fn msa_opens_beyond_shared_memory_and_refuses_above_the_device_budget() {
     );
 }
 
-/// The sparse msa kernel counts `capacity::MSA_MAX_DEGREE` neighbours per
-/// spin. A denser graph uses dense storage and the session stays usable.
+/// A sparse star graph whose hub exceeds `capacity::MSA_MAX_DEGREE` (62)
+/// stays on sparse storage via the wide 25-plane counter instead of spilling
+/// to an `O(N^2)` dense matrix.
 #[test]
 #[ignore = "requires a CUDA GPU"]
 fn msa_routes_a_spin_with_more_than_sixty_two_neighbours() {
@@ -86,7 +87,7 @@ fn msa_routes_a_spin_with_more_than_sixty_two_neighbours() {
 
     let device = CudaDevice::open_with_nodes(0, KernelKind::Msa, MSA_DEFAULT_NODES)
         .expect("msa opens at its default");
-    // A star: node 0 has 63 neighbours, one above the budget.
+    // A star: node 0 has 63 neighbours, low density (63 / 2016 = 3.1%).
     let edges: Vec<(usize, usize)> = (1..=63).map(|i| (0, i)).collect();
     let graph = IsingGraph::new(vec![0.0; 64], vec![1.0; 63], edges);
     let params = SampleParams {
@@ -97,6 +98,51 @@ fn msa_routes_a_spin_with_more_than_sixty_two_neighbours() {
     };
     let reads = sample_ising(&device, &graph, &params, KernelKind::Msa).unwrap();
     assert_eq!(reads.len(), 8);
+    assert_eq!(
+        quip_solver_cuda::streaming::last_storage(&device),
+        Some(quip_solver_cuda::capacity::Storage::Sparse)
+    );
+}
+
+/// A 20,000-node hub graph (degree-200 hub + ring) stays on sparse storage
+/// with DRAM spin spillover without OOM, while a 128-node complete graph
+/// routes automatically to dense storage.
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn msa_hub_graph_stays_sparse_and_dense_graph_spills_to_dense() {
+    if CudaDevice::device_count().unwrap_or(0) == 0 {
+        eprintln!("no CUDA device visible; skipping");
+        return;
+    }
+
+    let device =
+        CudaDevice::open_with_nodes(0, KernelKind::Msa, 20_000).expect("msa opens at 20,000 nodes");
+    let mut edges: Vec<(usize, usize)> = (1..=200).map(|i| (0, i)).collect();
+    for i in 1..20_000 {
+        let next = if i + 1 == 20_000 { 1 } else { i + 1 };
+        edges.push((i, next));
+    }
+    let hub_graph = IsingGraph::new(vec![0.0; 20_000], vec![1.0; edges.len()], edges);
+    let params = SampleParams {
+        num_reads: 64,
+        num_sweeps: 8,
+        sweeps_per_beta: 4,
+        seed: 3,
+        ..Default::default()
+    };
+    let hub_reads = sample_ising(&device, &hub_graph, &params, KernelKind::Msa).unwrap();
+    assert_eq!(hub_reads.len(), 64);
+    assert_eq!(
+        quip_solver_cuda::streaming::last_storage(&device),
+        Some(quip_solver_cuda::capacity::Storage::Sparse)
+    );
+
+    let k128_edges: Vec<(usize, usize)> = (0..128)
+        .flat_map(|u| ((u + 1)..128).map(move |v| (u, v)))
+        .collect();
+    let k128 = IsingGraph::new(vec![0.0; 128], vec![1.0; k128_edges.len()], k128_edges);
+    let dense_reads = sample_ising(&device, &k128, &params, KernelKind::Msa).unwrap();
+    assert_eq!(dense_reads.len(), 64);
     assert_eq!(
         quip_solver_cuda::streaming::last_storage(&device),
         Some(quip_solver_cuda::capacity::Storage::Dense)

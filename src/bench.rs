@@ -150,7 +150,7 @@ pub struct RunArgs {
     pub nodes: u64,
     /// Neighbours per node of the synthetic circulant graph (even, at least 2, below --nodes).
     /// Node i links to i+1 ..= i+degree/2 (mod n). The default 2 is a ring.
-    /// MSA uses dense storage above degree 62. SA and Gibbs route by memory footprint.
+    /// MSA routes by density and memory footprint. SA and Gibbs route by memory footprint.
     #[arg(long, default_value_t = 2, conflicts_with = "source")]
     pub degree: u64,
     /// Relabel the synthetic graph's nodes by a seeded random permutation. The
@@ -399,7 +399,7 @@ fn circulant_graph(n: u64, degree: u64, shuffle: Option<[u8; 32]>) -> IsingGraph
 /// Refuse a synthetic `degree` the circulant cannot build on `nodes` nodes,
 /// before any edge is allocated: it must be even, at least 2, below `nodes`
 /// (else pairs repeat and self-loops appear). Each kernel's normal storage
-/// routing applies: MSA uses dense storage above [`crate::capacity::MSA_MAX_DEGREE`],
+/// routing applies: MSA routes by calibrated density and VRAM footprint,
 /// while SA and Gibbs choose by memory footprint.
 fn check_degree(degree: u64, nodes: u64) -> Result<(), BenchError> {
     if degree < 2 || !degree.is_multiple_of(2) {
@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn msa_bench_degree_sixty_four_plans_dense_storage() {
+    fn msa_bench_degree_sixty_four_plans_sparse_storage() {
         use crate::capacity::{route_storage, DeviceLimits, ModelShape, Precision, Storage};
         use clap::Parser;
 
@@ -1138,7 +1138,7 @@ mod tests {
                 64,
                 &limits,
             ),
-            Storage::Dense,
+            Storage::Sparse,
         );
     }
 

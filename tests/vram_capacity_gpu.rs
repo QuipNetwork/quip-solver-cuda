@@ -576,24 +576,22 @@ fn dense_oversized_model_refused_before_allocation() {
 #[test]
 #[ignore = "requires a CUDA GPU"]
 fn degree_62_sparse_63_dense() {
-    let device = CudaDevice::open_with_nodes(0, KernelKind::Msa, 128).unwrap();
+    let device = CudaDevice::open_with_nodes(0, KernelKind::Msa, 1_000).unwrap();
     let p = SampleParams {
         num_reads: msa_device_reads(&device.limits),
         num_sweeps: 64,
         ..SampleParams::default()
     };
-    let graph = circulant(128, 62, Precision::Binary);
-    sample_ising(&device, &graph, &p, KernelKind::Msa).unwrap();
+    // Low-density graph above degree 62 (N=1,000, deg=64, density 6.4%) stays Sparse.
+    let sparse_graph = circulant(1_000, 64, Precision::Binary);
+    sample_ising(&device, &sparse_graph, &p, KernelKind::Msa).unwrap();
     assert_eq!(
         quip_solver_cuda::streaming::last_storage(&device),
         Some(Storage::Sparse)
     );
-    let mut graph = graph;
-    let mut edges = graph.edges.to_vec();
-    edges.push((0, 64));
-    graph.edges = edges.into();
-    graph.j.push(-1.0);
-    sample_ising(&device, &graph, &p, KernelKind::Msa).unwrap();
+    // High-density graph above the calibrated crossover (N=128, deg=64, density 50.4%) routes Dense.
+    let dense_graph = circulant(128, 64, Precision::Binary);
+    sample_ising(&device, &dense_graph, &p, KernelKind::Msa).unwrap();
     assert_eq!(
         quip_solver_cuda::streaming::last_storage(&device),
         Some(Storage::Dense)

@@ -79,20 +79,7 @@ pub fn probe(kernel: KernelKind, limits: &DeviceLimits, reads: usize) -> Vec<Pro
             Precision::Float32,
         ] {
             let shape = max_model(kernel, connectivity, precision, reads, limits);
-            // MSA complete-model searches retain dense accounting even below degree 63.
-            let routing_shape = if kernel == KernelKind::Msa {
-                connectivity.shape(usize::MAX)
-            } else {
-                shape
-            };
-            let storage = route_storage(
-                kernel,
-                routing_shape,
-                precision,
-                reads,
-                MSA_DEFAULT_BETAS,
-                limits,
-            );
+            let storage = route_storage(kernel, shape, precision, reads, MSA_DEFAULT_BETAS, limits);
             let footprint = footprint(
                 kernel,
                 shape,
