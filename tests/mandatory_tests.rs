@@ -57,6 +57,10 @@ const MANDATORY: &[(&str, &str)] = &[
         "tests/rng_streams_gpu.rs",
         "msa_real_sparse_lane_and_byte_modes_match_boltzmann",
     ),
+    (
+        "tests/rng_streams_gpu.rs",
+        "msa_dense_cooperative_and_tile_modes_match_boltzmann",
+    ),
 ];
 
 fn read(relative: &str) -> String {

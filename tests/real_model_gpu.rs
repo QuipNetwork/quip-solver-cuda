@@ -4,7 +4,9 @@ use quip_solver_cuda::capacity::{msa_device_reads, Storage};
 use quip_solver_cuda::coefficients::{plan, CoefficientPath};
 use quip_solver_cuda::cuda_device::{CudaDevice, MsaLane};
 use quip_solver_cuda::sampler::SampleError;
-use quip_solver_cuda::streaming::{bench_many_real, bench_one, sample_one, sample_one_real};
+use quip_solver_cuda::streaming::{
+    bench_many_real, bench_one, sample_one, sample_one_real, sample_one_real_forced,
+};
 use quip_solver_cuda::{IsingGraph, KernelKind, SampleParams};
 
 #[test]
@@ -425,7 +427,8 @@ fn real_sparse_acceptance_matches_replica_oracle() {
                 device.msa_shared_spins_cap = cap;
                 let mut repeated = Vec::new();
                 for _ in 0..2 {
-                    let reads = sample_one_real(&device, &graph, &params).unwrap();
+                    let reads =
+                        sample_one_real_forced(&device, &graph, &params, Storage::Sparse).unwrap();
                     assert_eq!(last_storage(&device), Some(Storage::Sparse));
                     assert_eq!(reads.len(), num_reads);
                     repeated.push(reads.into_iter().map(|read| read.spins).collect::<Vec<_>>());
@@ -468,7 +471,7 @@ fn real_sparse_acceptance_matches_replica_oracle() {
                 continue;
             }
             let run = |r| {
-                sample_one_real(&device, &graph, &test_params(r))
+                sample_one_real_forced(&device, &graph, &test_params(r), Storage::Sparse)
                     .unwrap()
                     .into_iter()
                     .map(|s| s.spins)

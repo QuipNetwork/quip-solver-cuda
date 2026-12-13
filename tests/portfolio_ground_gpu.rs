@@ -111,16 +111,23 @@ fn verify_portfolio(kernel: KernelKind, forced: bool, count: usize, sweeps: usiz
         .unwrap_or_else(|error| panic!("{}: {error}", state.file));
         assert_eq!(reads.len(), params.num_reads, "{}", state.file);
         // Small complete Gibbs models can have a smaller sparse footprint, so
-        // its automatic route depends on the device's instance count. A forced
-        // run must stay dense on every kernel.
+        // its automatic route depends on the device's instance count. Automatic
+        // MSA routes complete models with N >= MSA_DENSE_MIN_NODES to dense and
+        // smaller complete models to sparse. A forced run must stay dense on
+        // every kernel.
         if forced || kernel != KernelKind::Gibbs {
+            let expected_storage = if forced
+                || kernel == KernelKind::Sa
+                || (kernel == KernelKind::Msa
+                    && model.graph.num_nodes() >= quip_solver_cuda::capacity::MSA_DENSE_MIN_NODES)
+            {
+                Storage::Dense
+            } else {
+                Storage::Sparse
+            };
             assert_eq!(
                 last_storage(&device),
-                Some(if forced || kernel == KernelKind::Sa {
-                    Storage::Dense
-                } else {
-                    Storage::Sparse
-                }),
+                Some(expected_storage),
                 "{}",
                 state.file
             );
