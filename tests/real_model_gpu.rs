@@ -403,6 +403,15 @@ fn real_sparse_acceptance_matches_replica_oracle() {
         );
     }
     let p_exact = (-2.0 * (2.0 * f64::from(0.125_000_01_f32))).exp();
+    let test_params = |num_reads| SampleParams {
+        num_reads,
+        num_sweeps: 3,
+        sweeps_per_beta: 1,
+        seed: 42,
+        schedule: BetaSchedule::Linear,
+        beta_range: Some((1_000_000.0, 2.0)),
+        ..SampleParams::default()
+    };
     for degree in [20, 22] {
         let edges: Vec<_> = (0..64)
             .flat_map(|node| (1..=degree / 2).map(move |d| (node, (node + d) % 64)))
@@ -411,17 +420,9 @@ fn real_sparse_acceptance_matches_replica_oracle() {
         assert!(plan(KernelKind::Msa, &graph).is_err());
         for num_reads in [63, 64, 65, 128].into_iter().filter(|&r| r <= max_reads) {
             let mut shared_samples: Option<Vec<Vec<i8>>> = None;
+            let params = test_params(num_reads);
             for cap in [None, Some(0)] {
                 device.msa_shared_spins_cap = cap;
-                let params = SampleParams {
-                    num_reads,
-                    num_sweeps: 3,
-                    sweeps_per_beta: 1,
-                    seed: 42,
-                    schedule: BetaSchedule::Linear,
-                    beta_range: Some((1_000_000.0, 2.0)),
-                    ..SampleParams::default()
-                };
                 let mut repeated = Vec::new();
                 for _ in 0..2 {
                     let reads = sample_one_real(&device, &graph, &params).unwrap();
@@ -442,17 +443,17 @@ fn real_sparse_acceptance_matches_replica_oracle() {
                 } else {
                     shared_samples = Some(samples.clone());
                 }
-                let uniq = samples.iter().collect::<HashSet<_>>().len();
                 assert_eq!(
-                    uniq, num_reads,
+                    samples.iter().collect::<HashSet<_>>().len(),
+                    num_reads,
                     "distinct reads: degree={degree} cap={cap:?} reads={num_reads}"
                 );
-                let total_spins = (num_reads * 64) as f64;
+                let total_spins = f64::from(u32::try_from(num_reads * 64).unwrap());
                 let pos_spins: usize = samples
                     .iter()
                     .map(|s| s.iter().filter(|&&v| v == 1).count())
                     .sum();
-                let rate = pos_spins as f64 / total_spins;
+                let rate = f64::from(u32::try_from(pos_spins).unwrap()) / total_spins;
                 let tol = 5.0 * (p_exact * (1.0 - p_exact) / total_spins).sqrt();
                 assert!(
                     (rate - p_exact).abs() < tol,
@@ -467,27 +468,17 @@ fn real_sparse_acceptance_matches_replica_oracle() {
                 continue;
             }
             let run = |r| {
-                sample_one_real(
-                    &device,
-                    &graph,
-                    &SampleParams {
-                        num_reads: r,
-                        num_sweeps: 3,
-                        sweeps_per_beta: 1,
-                        seed: 42,
-                        schedule: BetaSchedule::Linear,
-                        beta_range: Some((1_000_000.0, 2.0)),
-                        ..SampleParams::default()
-                    },
-                )
-                .unwrap()
-                .into_iter()
-                .map(|s| s.spins)
-                .collect::<Vec<_>>()
+                sample_one_real(&device, &graph, &test_params(r))
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.spins)
+                    .collect::<Vec<_>>()
             };
-            let a = run(lo);
-            let b = run(hi);
-            assert_eq!(a[..lo], b[..lo], "prefix parity: degree={degree} {lo} vs {hi}");
+            assert_eq!(
+                run(lo)[..lo],
+                run(hi)[..lo],
+                "prefix parity: degree={degree} {lo} vs {hi}"
+            );
         }
     }
     device.msa_shared_spins_cap = None;

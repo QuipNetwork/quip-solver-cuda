@@ -466,8 +466,8 @@ fn dense_bipartite_models_reach_the_aligned_ground_state() {
     assert_every_chunk_reaches(&reads, expected, "unit K_30,30");
 }
 
-/// Weighted sparse MSA past degree 62 (K_71, degree 70) across Int8, Wide, and
-/// Float32 forced onto Storage::Sparse matches SA ground quality and keeps all
+/// Weighted sparse MSA past degree 62 (`K_71`, degree 70) across Int8, Wide, and
+/// Float32 forced onto `Storage::Sparse` matches SA ground quality and keeps all
 /// reads distinct at fixed hot beta.
 #[test]
 #[serial]
@@ -491,12 +491,17 @@ fn weighted_sparse_above_degree_62_matches_sa() {
         edges,
     );
 
-    let sa_best = sample_ising(device(KernelKind::Sa), &wide, &anneal(64, 2000), KernelKind::Sa)
-        .unwrap()
-        .iter()
-        .map(|r| r.energy_milli)
-        .min()
-        .unwrap();
+    let sa_best = sample_ising(
+        device(KernelKind::Sa),
+        &wide,
+        &anneal(64, 2000),
+        KernelKind::Sa,
+    )
+    .unwrap()
+    .iter()
+    .map(|r| r.energy_milli)
+    .min()
+    .unwrap();
     let msa_wide = sample_one_real_forced(
         device(KernelKind::Msa),
         &wide,
@@ -514,7 +519,12 @@ fn weighted_sparse_above_degree_62_matches_sa() {
         "wide K_71 sparse best {msa_best} trailed SA {sa_best}"
     );
 
-    let int8_expected = energy_milli(&vec![-1i8; n], &int8_graph.h, &int8_graph.j, &int8_graph.edges);
+    let int8_expected = energy_milli(
+        &vec![-1i8; n],
+        &int8_graph.h,
+        &int8_graph.j,
+        &int8_graph.edges,
+    );
     let int8_reads = sample_one_real_forced(
         device(KernelKind::Msa),
         &int8_graph,
@@ -532,7 +542,12 @@ fn weighted_sparse_above_degree_62_matches_sa() {
         "int8 K_71 sparse ground state"
     );
 
-    let real_expected = energy_milli(&vec![-1i8; n], &real_graph.h, &real_graph.j, &real_graph.edges);
+    let real_expected = energy_milli(
+        &vec![-1i8; n],
+        &real_graph.h,
+        &real_graph.j,
+        &real_graph.edges,
+    );
     let real_reads = sample_one_real_forced(
         device(KernelKind::Msa),
         &real_graph,
@@ -558,7 +573,11 @@ fn weighted_sparse_above_degree_62_matches_sa() {
         seed: 17,
         ..Default::default()
     };
-    for (name, g) in [("wide", &wide), ("int8", &int8_graph), ("real", &real_graph)] {
+    for (name, g) in [
+        ("wide", &wide),
+        ("int8", &int8_graph),
+        ("real", &real_graph),
+    ] {
         let reads = sample_one_real_forced(device(KernelKind::Msa), g, &hot, Storage::Sparse)
             .unwrap_or_else(|e| panic!("{name} K_71 hot: {e}"));
         let uniq = reads

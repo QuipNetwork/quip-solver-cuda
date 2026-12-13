@@ -23,7 +23,7 @@
 )]
 
 use quip_protocol::scoring::energy_milli;
-use quip_solver_cuda::capacity::{msa_device_reads, Storage};
+use quip_solver_cuda::capacity::Storage;
 use quip_solver_cuda::coefficients::{plan, CoefficientPath};
 use quip_solver_cuda::cuda_device::CudaDevice;
 use quip_solver_cuda::streaming::sample_one_real_forced;
@@ -66,13 +66,10 @@ fn cases(kind: KernelKind) -> Vec<(Storage, Vec<usize>)> {
             (Storage::Sparse, vec![64, 255, 256]),
             (Storage::Dense, vec![64, 255, 256]),
         ],
-        KernelKind::Msa => {
-            let dense = msa_device_reads(&device(kind).limits);
-            vec![
-                (Storage::Sparse, vec![64, 65, 1024]),
-                (Storage::Dense, vec![64, 65, dense]),
-            ]
-        }
+        KernelKind::Msa => vec![
+            (Storage::Sparse, vec![64, 65, 1024]),
+            (Storage::Dense, vec![64, 65, 256, 1024]),
+        ],
         KernelKind::Gibbs => unreachable!("Gibbs is out of scope"),
     }
 }
@@ -496,14 +493,14 @@ fn append_star(
     hub
 }
 
-/// Wide-degree Binary sparse MSA (`deg > 62`) on a star S_65, a mixed-degree
-/// color class (S_65 + S_4 sharing color 0), and extreme betas (0.0 and 100.0).
+/// Wide-degree Binary sparse MSA (`deg > 62`) on a star `S_65`, a mixed-degree
+/// color class (`S_65` + `S_4` sharing color 0), and extreme betas (`0.0` and `100.0`).
 ///
-/// For a star with hub field h0 and uniform couplings J, the partition function
+/// For a star with hub field `h0` and uniform couplings `J`, the partition function
 /// factorizes analytically:
-///   Z = 2 cosh(beta * h0) * (2 cosh(beta * J))^d
-/// so P(s_hub = -1) = 1 / (1 + exp(-2 * beta * h0)) and each leaf independently
-/// satisfies its bond with P(s_leaf = -s_hub) = 1 / (1 + exp(-2 * beta * J)).
+///   `Z = 2 cosh(beta * h0) * (2 cosh(beta * J))^d`
+/// so `P(s_hub = -1) = 1 / (1 + exp(-2 * beta * h0))` and each leaf independently
+/// satisfies its bond with `P(s_leaf = -s_hub) = 1 / (1 + exp(-2 * beta * J))`.
 ///
 /// MANDATORY: see the module comment.
 #[test]
@@ -551,7 +548,8 @@ fn msa_unit_wide_star_matches_boltzmann_at_fixed_beta() {
             .sum();
         hub_neg += seed_hub_neg;
         sat_bonds += seed_sat;
-        worst_hub_seed = worst_hub_seed.max((seed_hub_neg as f64 / NUM_READS as f64 - p_exact).abs());
+        worst_hub_seed =
+            worst_hub_seed.max((seed_hub_neg as f64 / NUM_READS as f64 - p_exact).abs());
         worst_sat_seed =
             worst_sat_seed.max((seed_sat as f64 / (NUM_READS * LEAVES) as f64 - p_exact).abs());
     }
@@ -683,7 +681,7 @@ fn real_energy(spins: &[i8], graph: &IsingGraph) -> f64 {
 }
 
 /// Real-coefficient (`QUIP_MSA_COEF_F32`) sparse MSA in lane mode (small color
-/// class), byte mode past degree 20 (16 copies of S_24), and zero-field ring
+/// class), byte mode past degree 20 (16 copies of `S_24`), and zero-field ring
 /// relaxation (`MSA_ZERO_ACCEPT` on `de == 0.0f`).
 ///
 /// MANDATORY: see the module comment.
@@ -692,6 +690,10 @@ fn real_energy(spins: &[i8], graph: &IsingGraph) -> f64 {
 #[ignore = "requires CUDA GPU; run with make test-gpu"]
 fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
     const SEEDS: u64 = 8;
+    const COPIES: usize = 16;
+    const LEAVES: usize = 24;
+    const READS: usize = 128;
+    const BETA_STAR: f64 = 0.20;
 
     // 1. Lane mode: K_4 with irrational coefficients (class size 1, 64 reads).
     let k4 = IsingGraph::new(
@@ -702,7 +704,7 @@ fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
             -0.414_213_56,
             0.271_828_18,
             -0.577_215_66,
-            0.693_147_18,
+            std::f64::consts::LN_2,
         ],
         vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
     );
@@ -760,10 +762,6 @@ fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
     );
 
     // 2. Byte mode (deg > 20): 16 disjoint copies of S_24 with real weights.
-    const COPIES: usize = 16;
-    const LEAVES: usize = 24;
-    const READS: usize = 128;
-    const BETA_STAR: f64 = 0.20;
     let mut h = Vec::new();
     let mut j = Vec::new();
     let mut edges = Vec::new();
@@ -779,7 +777,10 @@ fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
         ));
     }
     let stars = IsingGraph::new(h, j, edges);
-    assert!(plan(KernelKind::Msa, &stars).is_err(), "stars must use real f32");
+    assert!(
+        plan(KernelKind::Msa, &stars).is_err(),
+        "stars must use real f32"
+    );
     let p_exact = 1.0 / (1.0 + (-2.0 * BETA_STAR * FRAC_1_SQRT_2).exp());
     let mut hub_neg = 0usize;
     let mut sat_bonds = 0usize;
@@ -808,7 +809,7 @@ fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
         worst_sat_seed = worst_sat_seed
             .max((seed_sat as f64 / (READS * COPIES * LEAVES) as f64 - p_exact).abs());
     }
-    let total_hubs = (SEEDS as usize * READS * COPIES) as f64;
+    let total_hubs = (usize::try_from(SEEDS).unwrap() * READS * COPIES) as f64;
     let total_bonds = total_hubs * LEAVES as f64;
     let hub_share = hub_neg as f64 / total_hubs;
     let sat_share = sat_bonds as f64 / total_bonds;
@@ -850,5 +851,60 @@ fn msa_real_sparse_lane_and_byte_modes_match_boltzmann() {
     assert!(
         (best_e - target).abs() < 1e-6,
         "zero-field real ring did not relax to ground: got {best_e}, expected {target}"
+    );
+}
+
+/// Dense MSA cooperative modes (`replicas = 64, 128`, stride 4 and 2) and
+/// multi-pass tile modes (`replicas = 256, 512, 1024`, PASSES 1, 2, and 4)
+/// must each match the exact Boltzmann ground share across every coefficient
+/// path without replica collapse.
+/// MANDATORY: see the module comment.
+#[test]
+#[serial]
+#[ignore = "requires CUDA GPU; run with make test-gpu"]
+fn msa_dense_cooperative_and_tile_modes_match_boltzmann() {
+    const SEEDS: u64 = 4;
+    let mut misses = Vec::new();
+    for case in path_cases(KernelKind::Msa) {
+        let (p, ground) = ground_probability(&case.graph, case.beta);
+        for num_reads in [64usize, 128, 256, 512, 1024] {
+            let mut at_ground = 0usize;
+            let mut worst_seed = 0.0f64;
+            for seed in 0..SEEDS {
+                let params = SampleParams {
+                    num_reads,
+                    num_sweeps: 256,
+                    sweeps_per_beta: 4,
+                    beta_range: Some((case.beta, case.beta)),
+                    seed: 400 + seed,
+                    ..SampleParams::default()
+                };
+                let reads = spins(KernelKind::Msa, &case.graph, &params, Storage::Dense);
+                assert_eq!(reads.len(), num_reads);
+                let hits = reads
+                    .iter()
+                    .filter(|s| {
+                        energy_milli(s, &case.graph.h, &case.graph.j, &case.graph.edges) == ground
+                    })
+                    .count();
+                at_ground += hits;
+                worst_seed = worst_seed.max((hits as f64 / num_reads as f64 - p).abs());
+            }
+            let total = (usize::try_from(SEEDS).unwrap() * num_reads) as f64;
+            let share = at_ground as f64 / total;
+            let tol = 4.5 * (p * (1.0 - p) / total).sqrt();
+            let seed_tol = 6.5 * (p * (1.0 - p) / num_reads as f64).sqrt();
+            if (share - p).abs() >= tol || worst_seed >= seed_tol {
+                misses.push(format!(
+                    "Dense {} ({num_reads} reads): share {share:.4} vs {p:.4} (tol {tol:.4}), worst_seed {worst_seed:.4} (tol {seed_tol:.4})",
+                    case.name
+                ));
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "dense cooperative/tile Boltzmann check failed:\n{}",
+        misses.join("\n")
     );
 }

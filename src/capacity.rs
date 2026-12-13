@@ -357,7 +357,7 @@ pub(crate) fn msa_footprint_with_shared_cap(
         }
         let n = shape.nodes;
         let reads = reads.max(1);
-        let words = reads.div_ceil(MSA_LANES);
+        let words = msa_words(reads);
         let per_instance = n
             .saturating_mul(n)
             .max(1)
@@ -652,8 +652,8 @@ pub const MSA_MAX_READS: usize = MSA_LANES * MSA_REPLICA_WORDS;
 pub const MSA_SESSION_MAX_WORDS: usize = 16;
 
 /// Most reads one msa job gets: [`MSA_SESSION_MAX_WORDS`] words. A job runs
-/// the count it asks for in whole words, where the session footprint fits the
-/// device. Dense storage stays at [`msa_device_reads`].
+/// the count it asks for in whole power-of-two words on both sparse and dense
+/// storage, where the session footprint fits the device.
 pub const MSA_JOB_MAX_READS: usize = MSA_LANES * MSA_SESSION_MAX_WORDS;
 
 /// 64-lane replica words per spin that hold `reads` reads: a power of two,

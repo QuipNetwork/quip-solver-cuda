@@ -649,3 +649,111 @@ fn dense_reads_do_not_collapse_to_one_configuration() {
         }
     }
 }
+
+/// Non-power-of-two and 1,024-read dense MSA across Binary, Int8, Wide, and
+/// Real paths: verifies power-of-two word rounding, exact host energies,
+/// distinct hot reads, and brute-force ground state recovery.
+#[test]
+#[serial]
+#[ignore = "requires a CUDA GPU"]
+fn dense_non_power_of_two_and_1024_reads_stay_distinct_and_find_ground() {
+    use quip_protocol::scoring::energy_milli;
+    let device = open();
+    let counts = [1usize, 63, 64, 65, 129, 192, 256, 300, 1023, 1024];
+
+    let binary = sk(16, 11);
+    let binary_ground = ground_energy(&binary);
+    let int8 = weighted_graph(16, 12, CoefficientPath::WeightedInt8);
+    let int8_ground = ground_real_energy(&int8);
+    let wide = weighted_graph(16, 13, CoefficientPath::Wide);
+    let wide_ground = ground_real_energy(&wide);
+    let real = weighted_graph(16, 14, CoefficientPath::Float32);
+    let real_ground = ground_real_energy(&real);
+
+    for &num_reads in &counts {
+        let hot_for = |graph: &IsingGraph| {
+            let max_w = graph
+                .j
+                .iter()
+                .chain(&graph.h)
+                .map(|v| v.abs())
+                .fold(1.0_f64, f64::max);
+            let b = 0.01 / max_w;
+            SampleParams {
+                num_reads,
+                num_sweeps: 8,
+                sweeps_per_beta: 4,
+                beta_range: Some((b, b)),
+                seed: 21,
+                ..Default::default()
+            }
+        };
+        let hot = hot_for(&binary);
+        let cold = SampleParams {
+            num_reads,
+            num_sweeps: 512,
+            sweeps_per_beta: 4,
+            seed: 22,
+            ..Default::default()
+        };
+
+        let bin_hot = sample_one_real(&device, &binary, &hot)
+            .unwrap_or_else(|e| panic!("binary dense hot {num_reads} reads: {e}"));
+        assert_eq!(bin_hot.len(), num_reads);
+        if num_reads >= 64 {
+            assert!(
+                distinct_rows(bin_hot.into_iter().map(|r| r.spins)) > num_reads / 2,
+                "binary dense hot {num_reads} reads collapsed"
+            );
+        }
+
+        let bin_cold = sample_one_real(&device, &binary, &cold)
+            .unwrap_or_else(|e| panic!("binary dense cold {num_reads} reads: {e}"));
+        assert_eq!(bin_cold.len(), num_reads);
+        for r in &bin_cold {
+            let e = energy_milli(&r.spins, &binary.h, &binary.j, &binary.edges);
+            assert!((r.energy - f64::from(i32::try_from(e).unwrap()) / 1000.0).abs() < 1e-6);
+        }
+        if num_reads >= 64 {
+            let best = bin_cold
+                .iter()
+                .map(|r| energy_milli(&r.spins, &binary.h, &binary.j, &binary.edges))
+                .min()
+                .unwrap();
+            assert_eq!(best, binary_ground, "binary dense {num_reads} ground");
+        }
+
+        for (name, graph, ground) in [
+            ("int8", &int8, int8_ground),
+            ("wide", &wide, wide_ground),
+            ("real", &real, real_ground),
+        ] {
+            let hot_reads = sample_one_real(&device, graph, &hot_for(graph))
+                .unwrap_or_else(|e| panic!("{name} dense hot {num_reads} reads: {e}"));
+            assert_eq!(hot_reads.len(), num_reads);
+            if num_reads >= 64 {
+                assert!(
+                    distinct_rows(hot_reads.into_iter().map(|r| r.spins)) > num_reads / 2,
+                    "{name} dense hot {num_reads} reads collapsed"
+                );
+            }
+            let cold_reads = sample_one_real(&device, graph, &cold)
+                .unwrap_or_else(|e| panic!("{name} dense cold {num_reads} reads: {e}"));
+            assert_eq!(cold_reads.len(), num_reads);
+            for r in &cold_reads {
+                let host = host_real_energy(&r.spins, graph);
+                assert!((r.energy - host).abs() < 1e-4, "{name} energy mismatch");
+            }
+            if num_reads >= 64 {
+                let best = cold_reads
+                    .iter()
+                    .map(|r| host_real_energy(&r.spins, graph))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    (best - ground).abs() < 1e-3,
+                    "{name} dense {num_reads} ground: got {best}, expected {ground}"
+                );
+            }
+        }
+    }
+}

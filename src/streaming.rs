@@ -749,14 +749,6 @@ fn session_shape_and_storage(
     {
         storage = capacity::Storage::Sparse;
     }
-    // The dense kernel runs one thread for each replica and is measured to
-    // the device's default read count only.
-    let dense_reads = capacity::msa_device_reads(limits);
-    if kernel == KernelKind::Msa && storage == capacity::Storage::Dense && reads > dense_reads {
-        return Err(SampleError::Unsupported(format!(
-            "msa: {reads} reads exceed the {dense_reads} of dense storage"
-        )));
-    }
     Ok((shape, storage))
 }
 
@@ -850,19 +842,19 @@ fn build_msa_dense_state(
     betas: usize,
     arithmetic: SessionArithmetic,
 ) -> Result<AlgoState, SampleError> {
-    let words = reads.div_ceil(capacity::MSA_LANES);
+    let words = capacity::msa_words(reads);
     let path = arithmetic.coefficients.path;
     let lane = arithmetic.msa_lane.unwrap_or(DEFAULT_MSA_LANE);
     let integer_tables = path != CoefficientPath::Int8 && lane == MsaLane::I32;
     let shared_bytes = if path == CoefficientPath::Int8 {
-        (n.div_ceil(32) * 2 + 4) * 4
+        (n.div_ceil(32) * 2 + 256 + 32) * 4
     } else {
-        let coef_bytes = if path == CoefficientPath::WeightedInt8 {
-            1
-        } else {
-            4
-        };
-        256 * coef_bytes + 16
+        (256 + 256 + 32) * 4
+            + if integer_tables {
+                capacity::MSA_FIXED_SHARED_BYTES
+            } else {
+                0
+            }
     };
     Ok(AlgoState::MsaDense {
         words: to_kernel_i32("dense replica words", words)?,
@@ -1605,9 +1597,11 @@ impl<'a> SelfFeedingSession<'a> {
         // num_betas, num_betas and NEGLOG_LEN entries. Coefficients match the
         // selected module. The builder allocates three matrix/output slots,
         // N * words spin words and ceil(N/32) * words * 64 transposed words
-        // per nonce. Reads are clamped to 128. Each block uses 256 threads and
-        // shared memory for packed rows or a coefficient tile and four ballots.
-        // Drop joins the kernel before any buffer is released.
+        // per nonce, with power-of-two words up to 16 (1,024 reads). Each block
+        // uses 256 threads and dynamic shared memory for packed rows or a
+        // coefficient tile, 256 reduction partials, 32 ballots, and an optional
+        // per-rung threshold table on integer weighted lanes. Drop joins the
+        // kernel before any buffer is released.
         unsafe {
             b.launch(cfg)?;
         }
