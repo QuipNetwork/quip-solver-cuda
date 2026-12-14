@@ -1,5 +1,8 @@
 //! GPU allocation measurements for the MSA capacity estimate.
 
+#[path = "support/cuda_pool.rs"]
+mod cuda_pool;
+
 use cudarc::driver::{sys::CUdevice_attribute, CudaContext};
 use quip_solver_cuda::capacity::{
     msa_device_reads, msa_footprint, DeviceLimits, ModelShape, Precision, Storage,
@@ -59,11 +62,10 @@ fn oversized_model_refused_before_allocation() {
         num_sweeps: 1,
         ..SampleParams::default()
     };
-    ctx.synchronize().unwrap();
-    let (free_before, _) = ctx.mem_get_info().expect("free before refusal");
+    let reserved_before = cuda_pool::trim_and_reserved_bytes(&ctx);
     let result = sample_ising(&device, &graph, &params, KernelKind::Msa);
     ctx.synchronize().unwrap();
-    let (free_after, _) = ctx.mem_get_info().expect("free after refusal");
+    let reserved_after = cuda_pool::reserved_bytes(&ctx);
     match result {
         Err(SampleError::ModelExceedsDeviceMemory {
             nodes: rejected_nodes,
@@ -84,10 +86,10 @@ fn oversized_model_refused_before_allocation() {
             samples.len()
         ),
     }
-    eprintln!("refused model: free_before={free_before} free_after={free_after}");
+    eprintln!("refused model: reserved_before={reserved_before} reserved_after={reserved_after}");
     assert!(
-        free_before.saturating_sub(free_after) <= 2 << 20,
-        "refused session allocated device memory: before={free_before}, after={free_after}"
+        reserved_after.saturating_sub(reserved_before) <= 2 << 20,
+        "refused session allocated device memory: before={reserved_before}, after={reserved_after}"
     );
 }
 
@@ -95,7 +97,7 @@ fn oversized_model_refused_before_allocation() {
 // This keeps real models out of the mining stream, which must refuse off-grid data.
 struct AllocationAtLaunch {
     ctx: Arc<CudaContext>,
-    free: Arc<AtomicUsize>,
+    reserved: Arc<AtomicUsize>,
 }
 
 impl<S> tracing_subscriber::Layer<S> for AllocationAtLaunch
@@ -104,8 +106,8 @@ where
 {
     fn on_enter(&self, id: &tracing::span::Id, context: tracing_subscriber::layer::Context<'_, S>) {
         if context.span(id).unwrap().metadata().name() == "launch" {
-            let (free, _) = self.ctx.mem_get_info().expect("free with session alive");
-            self.free.store(free, Ordering::SeqCst);
+            let reserved = cuda_pool::reserved_bytes(&self.ctx);
+            self.reserved.store(reserved, Ordering::SeqCst);
         }
     }
 }
@@ -153,7 +155,7 @@ fn msa_sparse_allocation_cases(
                     precision
                 );
             }
-            ctx.synchronize().unwrap();
+            let reserved_before = cuda_pool::trim_and_reserved_bytes(&ctx);
             let (free_before, _) = ctx.mem_get_info().expect("free before session");
             let limits = DeviceLimits {
                 shared_bytes_per_block: attribute(
@@ -188,10 +190,10 @@ fn msa_sparse_allocation_cases(
             );
             let width = stream_width(&device, KernelKind::Msa);
             assert_eq!(footprint.instances, width);
-            let free = Arc::new(AtomicUsize::new(0));
+            let reserved = Arc::new(AtomicUsize::new(0));
             let observer = AllocationAtLaunch {
                 ctx: Arc::clone(&ctx),
-                free: Arc::clone(&free),
+                reserved: Arc::clone(&reserved),
             };
             tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(observer),
@@ -204,10 +206,10 @@ fn msa_sparse_allocation_cases(
                     }
                 },
             );
-            let free_after = free.load(Ordering::SeqCst);
-            assert_ne!(free_after, 0, "launch observer must run");
-            let measured = free_before
-                .checked_sub(free_after)
+            let reserved_after = reserved.load(Ordering::SeqCst);
+            assert_ne!(reserved_after, 0, "launch observer must run");
+            let measured = reserved_after
+                .checked_sub(reserved_before)
                 .expect("session consumes memory");
             ctx.synchronize().unwrap();
             eprintln!("degree={degree} precision={precision:?} betas={betas} instances={} measured={measured} footprint={}", footprint.instances, footprint.total());
@@ -259,12 +261,11 @@ fn gibbs_allocation_cases(cases: &[(usize, Storage)], reads: usize, precisions: 
                 footprint.instances,
                 stream_width(&device, KernelKind::Gibbs)
             );
-            ctx.synchronize().unwrap();
-            let (before, _) = ctx.mem_get_info().unwrap();
-            let free = Arc::new(AtomicUsize::new(0));
+            let before = cuda_pool::trim_and_reserved_bytes(&ctx);
+            let reserved = Arc::new(AtomicUsize::new(0));
             let observer = AllocationAtLaunch {
                 ctx: Arc::clone(&ctx),
-                free: Arc::clone(&free),
+                reserved: Arc::clone(&reserved),
             };
             tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(observer),
@@ -288,9 +289,9 @@ fn gibbs_allocation_cases(cases: &[(usize, Storage)], reads: usize, precisions: 
                 quip_solver_cuda::streaming::last_storage(&device),
                 Some(storage)
             );
-            let after = free.load(Ordering::SeqCst);
+            let after = reserved.load(Ordering::SeqCst);
             assert_ne!(after, 0);
-            let measured = before.checked_sub(after).unwrap();
+            let measured = after.checked_sub(before).unwrap();
             eprintln!("gibbs N={nodes} precision={precision:?} instances={} measured={measured} footprint={}", footprint.instances, footprint.total());
             assert!(measured > 0);
             assert!(measured <= footprint.total());
@@ -331,12 +332,11 @@ fn sa_allocation_cases(cases: &[(usize, Storage)], reads: usize, precisions: &[P
                 1,
                 &device.limits,
             );
-            ctx.synchronize().unwrap();
-            let (before, _) = ctx.mem_get_info().unwrap();
-            let free = Arc::new(AtomicUsize::new(0));
+            let before = cuda_pool::trim_and_reserved_bytes(&ctx);
+            let reserved = Arc::new(AtomicUsize::new(0));
             let observer = AllocationAtLaunch {
                 ctx: Arc::clone(&ctx),
-                free: Arc::clone(&free),
+                reserved: Arc::clone(&reserved),
             };
             tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(observer),
@@ -360,9 +360,9 @@ fn sa_allocation_cases(cases: &[(usize, Storage)], reads: usize, precisions: &[P
                 quip_solver_cuda::streaming::last_storage(&device),
                 Some(storage)
             );
-            let after = free.load(Ordering::SeqCst);
+            let after = reserved.load(Ordering::SeqCst);
             assert_ne!(after, 0);
-            let measured = before.checked_sub(after).unwrap();
+            let measured = after.checked_sub(before).unwrap();
             eprintln!(
                 "sa storage={storage:?} precision={precision:?} measured={measured} footprint={}",
                 footprint.total()
@@ -434,8 +434,7 @@ fn measure_dense_allocation(
 ) {
     let nodes = graph.num_nodes();
     let num_reads = msa_device_reads(&device.limits);
-    ctx.synchronize().unwrap();
-    let (free_before, _) = ctx.mem_get_info().unwrap();
+    let reserved_before = cuda_pool::trim_and_reserved_bytes(ctx);
     let footprint = msa_footprint(
         ModelShape {
             nodes,
@@ -448,10 +447,10 @@ fn measure_dense_allocation(
         1,
         &device.limits,
     );
-    let free = Arc::new(AtomicUsize::new(0));
+    let reserved = Arc::new(AtomicUsize::new(0));
     let observer = AllocationAtLaunch {
         ctx: Arc::clone(ctx),
-        free: Arc::clone(&free),
+        reserved: Arc::clone(&reserved),
     };
     let p = SampleParams {
         num_reads,
@@ -463,9 +462,9 @@ fn measure_dense_allocation(
     tracing::subscriber::with_default(tracing_subscriber::registry().with(observer), || {
         dense_timing(device, graph, &p, precision, footprint.instances);
     });
-    let free_after = free.load(Ordering::SeqCst);
-    assert_ne!(free_after, 0);
-    let measured = free_before.checked_sub(free_after).unwrap();
+    let reserved_after = reserved.load(Ordering::SeqCst);
+    assert_ne!(reserved_after, 0);
+    let measured = reserved_after.checked_sub(reserved_before).unwrap();
     let exact = footprint.total();
     eprintln!(
         "dense {precision:?} N={nodes} instances={} measured={measured} footprint={exact}",
@@ -547,8 +546,7 @@ fn dense_oversized_model_refused_before_allocation() {
         ..SampleParams::default()
     };
     let ctx = CudaContext::new(0).unwrap();
-    ctx.synchronize().unwrap();
-    let (before, _) = ctx.mem_get_info().unwrap();
+    let before = cuda_pool::trim_and_reserved_bytes(&ctx);
     let error =
         quip_solver_cuda::streaming::sample_one_real_forced(&device, &graph, &p, Storage::Dense)
             .unwrap_err();
@@ -569,8 +567,8 @@ fn dense_oversized_model_refused_before_allocation() {
     assert!(required_bytes > available_bytes);
     assert_eq!(available_bytes, limits.usable_bytes());
     ctx.synchronize().unwrap();
-    let (after, _) = ctx.mem_get_info().unwrap();
-    assert!(before.saturating_sub(after) <= 2 << 20);
+    let after = cuda_pool::reserved_bytes(&ctx);
+    assert!(after.saturating_sub(before) <= 2 << 20);
 }
 
 #[test]
@@ -808,8 +806,7 @@ fn check_derived_boundaries(
             device.max_nodes = shape.nodes;
             let graph = |n| boundary_graph(conn, n, precision);
             let over = graph(shape.nodes + 1);
-            ctx.synchronize().unwrap();
-            let (before, _) = ctx.mem_get_info().unwrap();
+            let before = cuda_pool::trim_and_reserved_bytes(&ctx);
             let error = sample_one_real(&device, &over, p).unwrap_err();
             assert!(
                 matches!(error, SampleError::ModelExceedsDeviceMemory { .. }),
@@ -833,8 +830,8 @@ fn check_derived_boundaries(
                 ));
             }
             ctx.synchronize().unwrap();
-            let (after, _) = ctx.mem_get_info().unwrap();
-            assert!(before.saturating_sub(after) <= 2 << 20);
+            let after = cuda_pool::reserved_bytes(&ctx);
+            assert!(after.saturating_sub(before) <= 2 << 20);
             let fits = graph(shape.nodes);
             assert_eq!(
                 sample_one_real(&device, &fits, p).unwrap().len(),

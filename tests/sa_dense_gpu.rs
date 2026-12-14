@@ -1,5 +1,8 @@
 //! Dense SA sample parity, planted ground states, and memory admission.
 
+#[path = "support/cuda_pool.rs"]
+mod cuda_pool;
+
 use cudarc::driver::CudaContext;
 use quip_solver_cuda::capacity::{max_model, Connectivity, Precision, Storage};
 use quip_solver_cuda::coefficients::{self, CoefficientPath};
@@ -290,8 +293,7 @@ fn sa_dense_model_past_limit_refused() {
     assert_eq!(reads.len(), 32);
     let graph = complete(model.nodes + 1, Precision::Binary, true);
     let ctx = CudaContext::new(0).unwrap();
-    ctx.synchronize().unwrap();
-    let (before, _) = ctx.mem_get_info().unwrap();
+    let before = cuda_pool::trim_and_reserved_bytes(&ctx);
     let error = sample_one(&device, &graph, &params, KernelKind::Sa).unwrap_err();
     let SampleError::ModelExceedsDeviceMemory {
         required_bytes,
@@ -305,8 +307,8 @@ fn sa_dense_model_past_limit_refused() {
     assert!(required_bytes > available_bytes);
     assert_eq!(instances, device.max_sms);
     ctx.synchronize().unwrap();
-    let (after, _) = ctx.mem_get_info().unwrap();
-    assert!(before.abs_diff(after) <= 2 << 20);
+    let after = cuda_pool::reserved_bytes(&ctx);
+    assert!(after.saturating_sub(before) <= 2 << 20);
     eprintln!(
         "SA dense boundary={} before={before} after={after}",
         model.nodes

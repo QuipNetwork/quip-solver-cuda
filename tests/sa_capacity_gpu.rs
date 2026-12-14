@@ -1,5 +1,8 @@
 //! SA global-state parity and device-memory admission.
 
+#[path = "support/cuda_pool.rs"]
+mod cuda_pool;
+
 use cudarc::driver::CudaContext;
 use quip_solver_cuda::capacity::{max_model, Connectivity, Precision};
 use quip_solver_cuda::cuda_device::CudaDevice;
@@ -151,8 +154,7 @@ fn sa_model_past_limit_refused_before_allocation_case(num_reads: usize) {
         bench_one(&device, &graph, &params, KernelKind::Sa, None).unwrap();
         let graph = circulant(model.nodes + 1, wide);
         let ctx = CudaContext::new(0).unwrap();
-        ctx.synchronize().unwrap();
-        let (before, _) = ctx.mem_get_info().unwrap();
+        let before = cuda_pool::trim_and_reserved_bytes(&ctx);
         // Memory refusal must take precedence over an optional lower node cap.
         device.max_nodes = 5000;
         for error in [
@@ -173,13 +175,13 @@ fn sa_model_past_limit_refused_before_allocation_case(num_reads: usize) {
             assert_eq!(instances, device.max_sms);
         }
         ctx.synchronize().unwrap();
-        let (after, _) = ctx.mem_get_info().unwrap();
+        let after = cuda_pool::reserved_bytes(&ctx);
         eprintln!(
             "SA {precision:?} boundary={} before={before} after={after}",
             model.nodes
         );
         assert!(
-            before.abs_diff(after) <= 2 << 20,
+            after.saturating_sub(before) <= 2 << 20,
             "before={before} after={after}"
         );
     }
