@@ -1,5 +1,8 @@
 //! Gibbs shared-prefix parity and device-memory admission.
 
+#[path = "support/cuda_pool.rs"]
+mod cuda_pool;
+
 use cudarc::driver::CudaContext;
 use quip_solver_cuda::capacity::{instances, max_model, Connectivity, Precision};
 use quip_solver_cuda::cuda_device::CudaDevice;
@@ -136,8 +139,7 @@ fn gibbs_model_past_limit_refused_before_allocation() {
     bench_one(&device, &graph, &params(), KernelKind::Gibbs, None).unwrap();
     let graph = circulant(model.nodes + 1);
     let ctx = CudaContext::new(0).unwrap();
-    ctx.synchronize().unwrap();
-    let (before, _) = ctx.mem_get_info().unwrap();
+    let before = cuda_pool::trim_and_reserved_bytes(&ctx);
     device.max_nodes = 4800;
     for error in [
         sample_one(&device, &graph, &params(), KernelKind::Gibbs).unwrap_err(),
@@ -157,10 +159,10 @@ fn gibbs_model_past_limit_refused_before_allocation() {
         assert_eq!(count, instances(KernelKind::Gibbs, device.max_sms));
     }
     ctx.synchronize().unwrap();
-    let (after, _) = ctx.mem_get_info().unwrap();
+    let after = cuda_pool::reserved_bytes(&ctx);
     eprintln!(
         "Gibbs boundary={} before={before} after={after}",
         model.nodes
     );
-    assert!(before.abs_diff(after) <= 2 << 20);
+    assert!(after.saturating_sub(before) <= 2 << 20);
 }
