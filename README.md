@@ -74,6 +74,7 @@ Use `--nonces 1` to measure the time of one model alone.
 | `quip-cuda-msa-descent` | the `quip-cuda-msa` kernel, then host greedy and loop descent |
 | `quip-cuda-gibbs` | heat-bath Gibbs |
 | `quip-cuda-otsuka` | Otsuka cluster annealing for `quip/twisted-ice-dimer` jobs, CUDA SA otherwise |
+| `quip-cuda-torus` | continuous-angle Collective Switched Motion (arXiv:2605.30355), shared-memory accelerated for planar and torus graphs |
 
 Each [release](https://gitlab.com/quip.network/quip-solver-cuda/-/releases)
 provides prebuilt `amd64` binaries.
@@ -312,6 +313,24 @@ See the [calibration and session results](docs/perf/2026-10-cuda-lease-screen.md
 
 The probe kernel comes from rdyplayerB's
 [QuipNetwork/quip-solver-cuda#1](https://github.com/QuipNetwork/quip-solver-cuda/pull/1).
+
+## Torus solver (`quip-cuda-torus`)
+
+`quip-cuda-torus` runs continuous-angle Collective Switched Motion (Zick, Shukla,
+Marakov, arXiv:2605.30355) on one CUDA GPU. Each spin maps to an angle in
+`[0, 360)` degrees. A sweep updates every edge in one proper edge-color class in
+parallel and applies a dual-window twist near a random axis every 3 sweeps.
+Readout picks the lowest-energy spin vector across 100 circle bisectors. Local
+fields couple each angle to a per-trial moving ghost angle that steps against
+the net field torque.
+
+When one trial's angle row (`4 * N` bytes) fits inside opt-in block shared
+memory (up to about 24,576 nodes on `sm_86`), `torus_anneal_smem` keeps angles
+on chip across every sweep. Larger models fall back to `torus_anneal_global`.
+The solver ignores `beta_range`, `sweeps_per_beta`, and `schedule` because this
+dynamics has no inverse temperature. Set `QUIP_TORUS_WIDTH` to a power-of-two
+warp count (`32` through `1024`) to override the automatic threads-per-trial
+width.
 
 ## Otsuka cluster miner (`quip-cuda-otsuka`)
 

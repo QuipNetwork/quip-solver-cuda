@@ -7,7 +7,7 @@
 
 use std::process::{Command, Output, Stdio};
 
-const BINARIES: [&str; 7] = [
+const BINARIES: [&str; 8] = [
     env!("CARGO_BIN_EXE_quip-cuda-sa"),
     env!("CARGO_BIN_EXE_quip-cuda-gibbs"),
     env!("CARGO_BIN_EXE_quip-cuda-msa"),
@@ -15,6 +15,7 @@ const BINARIES: [&str; 7] = [
     env!("CARGO_BIN_EXE_quip-cuda-otsuka"),
     env!("CARGO_BIN_EXE_quip-cuda-dipolar"),
     env!("CARGO_BIN_EXE_quip-cuda-flow-loops"),
+    env!("CARGO_BIN_EXE_quip-cuda-torus"),
 ];
 
 fn headless(binary: &str, flag: &str) -> Output {

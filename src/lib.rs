@@ -8,6 +8,7 @@
 //! - `quip-cuda-otsuka` — Otsuka cluster moves for validated families, with SA fallback
 //! - `quip-cuda-flow-loops` — constrained loop search for flow and polariton families
 //! - `quip-cuda-dipolar` — D-static string and loop search for explicit family instances
+//! - `quip-cuda-torus` — continuous-angle Collective Switched Motion on one GPU
 //!
 //! Kernels are the v0.2 self-feeding persistent kernels (`GPU/cuda_sa.cu` /
 //! `GPU/cuda_gibbs.cu`, copied verbatim into `kernels/`): a kernel-side
@@ -50,6 +51,7 @@ mod slowdown_a4000;
 mod stream_pool;
 pub mod streaming;
 pub mod topology;
+pub mod torus;
 
 pub use kernel::KernelKind;
 pub use quip_solver_core::{IsingGraph, SampleParams, SamplerResult};
