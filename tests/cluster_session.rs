@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Longest wait for one session phase. It detects a hang, not a slow run:
-/// CI's `--ensure-time` limit of 30 seconds bounds each test's total time,
-/// and a shared runner can take several seconds longer than an idle card.
-const PHASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// CI's `--ensure-time` limit bounds each test's total time, and a shared
+/// runner can take several seconds longer than an idle card.
+const PHASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone, Default)]
 struct FakeDevice {

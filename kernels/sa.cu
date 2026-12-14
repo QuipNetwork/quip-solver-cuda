@@ -458,14 +458,12 @@ __global__ void cuda_sa_self_feeding(
             // Abort-on-cancel: the host writes EXIT_ABORT when the
             // coordinator abandons the round. EXIT_AFTER_MODEL is not
             // honoured here, so a pre-armed exit still anneals the model.
+            // Poll every 8 sweeps so large `sweeps_per_beta` schedules cancel
+            // without waiting through thousands of sweeps per rung.
+            unsigned int sweep_step = 0u;
             for (int beta_idx = 0;
-                 beta_idx < num_betas;
+                 beta_idx < num_betas && !aborted;
                  beta_idx++) {
-                if ((beta_idx & 7) == 0 &&
-                    nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT) {
-                    aborted = true;
-                    break;
-                }
 #ifdef QUIP_SA_WIDE
                 const long long rung_beta = __ldg(&beta_fixed[(long long)slot_idx * num_betas + beta_idx]);
                 const int rung_cut = __ldg(&delta_cut[(long long)slot_idx * num_betas + beta_idx]);
@@ -480,6 +478,11 @@ __global__ void cuda_sa_self_feeding(
                 for (int sweep = 0;
                      sweep < sweeps_per_beta;
                      sweep++) {
+                    if ((sweep_step++ & 7u) == 0u &&
+                        nonce_ctrl[ctrl_base + CTRL_EXIT_NOW] == EXIT_ABORT) {
+                        aborted = true;
+                        break;
+                    }
                     // One draw per sweep picks the node that sits it out.
                     // The last sweep of the anneal leaves none out, so every
                     // node is settled at the coldest rung; the draw is made

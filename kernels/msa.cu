@@ -1028,20 +1028,8 @@ __device__ __forceinline__ bool anneal_model(
 #endif
 
     bool aborted = false;
-    for (int beta_idx = 0; beta_idx < mdl.num_betas; ++beta_idx) {
-        // Abort-on-cancel, decided through shared memory so every thread
-        // leaves at the same rung (the loop body has barriers).
-        if ((beta_idx & 7) == 0) {
-            if (tid == 0) {
-                *s_abort = (*mdl.exit_flag == EXIT_ABORT);
-            }
-            __syncthreads();
-            if (*s_abort) {
-                aborted = true;
-                break;
-            }
-        }
-
+    unsigned int sweep_step = 0u;
+    for (int beta_idx = 0; beta_idx < mdl.num_betas && !aborted; ++beta_idx) {
         float beta = __ldg(&mdl.beta_schedule[beta_idx]);
 #ifndef QUIP_MSA_WEIGHTED
         // Acceptance of one and two steps of cost at this rung, plus the
@@ -1099,6 +1087,18 @@ __device__ __forceinline__ bool anneal_model(
 #endif
 
         for (int sweep = 0; sweep < mdl.sweeps_per_beta; ++sweep) {
+            // Abort-on-cancel, decided through shared memory so every thread
+            // leaves at the same sweep (the loop body has barriers).
+            if ((sweep_step++ & 7u) == 0u) {
+                if (tid == 0) {
+                    *s_abort = (*mdl.exit_flag == EXIT_ABORT);
+                }
+                __syncthreads();
+                if (*s_abort) {
+                    aborted = true;
+                    break;
+                }
+            }
 #ifndef QUIP_MSA_WEIGHTED
             const u64 sweep_hash = splitmix64(
                 mdl.slot_seed ^ ((u64)beta_idx << 20) ^ (u64)sweep);
