@@ -42,6 +42,10 @@ path = "src/bin/quip_cuda_flow_loops.rs"
 name = "quip-cuda-dipolar"
 path = "src/bin/quip_cuda_dipolar.rs"
 
+[[bin]]
+name = "quip-cuda-torus"
+path = "src/bin/quip_cuda_torus.rs"
+
 # The solver contract (quip-proto, quip-protocol, quip-solver-core) is
 # published to crates.io from quip.network/quip-solver-core. Bump the pinned
 # version to adopt newer shared code.
