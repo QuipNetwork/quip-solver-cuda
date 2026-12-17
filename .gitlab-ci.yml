@@ -141,7 +141,7 @@ arch-coverage:
           - .gitlab/ci-toolchain.Dockerfile
           - .gitlab-ci.yml
   script:
-    - cargo test --release --test arch_coverage -- --include-ignored
+    - cargo test --locked --release --test arch_coverage -- --include-ignored
 
 # The fast suite, on GPU hardware, on every branch pipeline. The `cuda` tag
 # selects the GPU hosts (lovelace, finney), whose docker runners expose the
@@ -173,8 +173,8 @@ test:
   script:
     - nvidia-smi
     - cargo fmt --all --check
-    - cargo clippy --release --all-targets --all-features -- -D warnings
-    - cargo test --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
+    - cargo clippy --locked --release --all-targets --all-features -- -D warnings
+    - cargo test --locked --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
 
 .build:
   stage: build
@@ -203,7 +203,7 @@ build-amd64:
         echo "  BINS:     $listed" >&2
         exit 1
       fi
-    - cargo build --release --bins
+    - cargo build --locked --release --bins
     - mkdir -p dist
     - for b in $BINS; do cp "target/release/$b" "dist/$b-linux-amd64"; done
 
