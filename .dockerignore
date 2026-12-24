@@ -2,3 +2,13 @@ target/
 .git/
 bench-out/
 .beads/
+.cargo/
+.dolt/
+.worktrees/
+.tmp/
+.code-review-graph/
+.rustcheck/
+.venv/
+**/__pycache__/
+.ruff_cache/
+.env

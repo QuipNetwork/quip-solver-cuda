@@ -16,6 +16,7 @@
 //! small, fixed shape.
 
 use crate::schema::{BenchRecord, Metric, Source};
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// Failures parsing or folding a Nsight report.
@@ -130,7 +131,7 @@ fn nsys_cols(header: &[String]) -> Result<NsysCols, NsightError> {
 
 fn parse_nsys_row(line: &str, cols: &NsysCols) -> Result<Option<KernSum>, NsightError> {
     let fields = split_csv_line(line);
-    let name = field(&fields, cols.name, "Name")?.to_owned();
+    let name = field(&fields, cols.name, "Name")?;
     if !name.contains("self_feeding") {
         return Ok(None);
     }
@@ -138,7 +139,7 @@ fn parse_nsys_row(line: &str, cols: &NsysCols) -> Result<Option<KernSum>, Nsight
         total_ns: parse_u64(field(&fields, cols.total, "Total Time (ns)")?)?,
         instances: parse_u64(field(&fields, cols.instances, "Instances")?)?,
         avg_ns: parse_u64(field(&fields, cols.avg, "Avg (ns)")?)?,
-        name,
+        name: name.to_owned(),
     }))
 }
 
@@ -171,7 +172,6 @@ pub fn parse_nsys_kern_sum(csv: &str) -> Result<Vec<KernSum>, NsightError> {
 /// [`parse_ncu_csv`].
 #[derive(Default)]
 struct NcuRow {
-    id: String,
     duration: Option<f64>,
     sm_efficiency: Option<f64>,
     occupancy: Option<f64>,
@@ -187,16 +187,20 @@ const METRIC_L2_HIT: &str = "lts__t_sector_hit_rate.pct";
 const METRIC_L1_HIT: &str = "l1tex__t_sector_hit_rate.pct";
 const METRIC_DRAM: &str = "dram__throughput.avg.pct_of_peak_sustained_elapsed";
 
-fn ncu_row(rows: &mut Vec<NcuRow>, id: String) -> &mut NcuRow {
-    if let Some(index) = rows.iter().position(|row| row.id == id) {
-        return &mut rows[index];
-    }
-    rows.push(NcuRow {
-        id,
-        ..NcuRow::default()
-    });
-    let last = rows.len() - 1;
-    &mut rows[last]
+fn ncu_row<'a>(
+    rows: &'a mut Vec<NcuRow>,
+    index_by_id: &mut HashMap<String, usize>,
+    id: &str,
+) -> &'a mut NcuRow {
+    let index = if let Some(&index) = index_by_id.get(id) {
+        index
+    } else {
+        let index = rows.len();
+        index_by_id.insert(id.to_owned(), index);
+        rows.push(NcuRow::default());
+        index
+    };
+    &mut rows[index]
 }
 
 fn store_ncu_metric(entry: &mut NcuRow, metric_name: &str, value: f64) {
@@ -253,12 +257,17 @@ pub fn parse_ncu_csv(csv: &str) -> Result<Vec<NcuMetrics>, NsightError> {
     let metric_value_i = find_column(&header, "Metric Value")?;
 
     let mut by_id: Vec<NcuRow> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
     for line in lines {
         let fields = split_csv_line(line);
-        let id = field(&fields, id_i, "ID")?.to_owned();
-        let metric_name = field(&fields, metric_name_i, "Metric Name")?.to_owned();
+        let id = field(&fields, id_i, "ID")?;
+        let metric_name = field(&fields, metric_name_i, "Metric Name")?;
         let value = parse_f64(field(&fields, metric_value_i, "Metric Value")?)?;
-        store_ncu_metric(ncu_row(&mut by_id, id), &metric_name, value);
+        store_ncu_metric(
+            ncu_row(&mut by_id, &mut index_by_id, id),
+            metric_name,
+            value,
+        );
     }
 
     let out: Vec<NcuMetrics> = by_id

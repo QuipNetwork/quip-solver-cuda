@@ -478,11 +478,11 @@ struct SpanStart(Instant);
 /// calls to build each cell's [`HostSpans`] from the Task-2 seam spans,
 /// without threading extra return values out of `bench_many`/`sample_one`.
 struct SpanAggregator {
-    totals: Arc<Mutex<HashMap<String, u64>>>,
+    totals: Arc<Mutex<HashMap<&'static str, u64>>>,
 }
 
 impl SpanAggregator {
-    fn new() -> (Self, Arc<Mutex<HashMap<String, u64>>>) {
+    fn new() -> (Self, Arc<Mutex<HashMap<&'static str, u64>>>) {
         let totals = Arc::new(Mutex::new(HashMap::new()));
         (
             Self {
@@ -511,12 +511,12 @@ where
             u64::try_from(s.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
         let mut totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
-        *totals.entry(span.name().to_owned()).or_insert(0) += busy_ns;
+        *totals.entry(span.name()).or_insert(0) += busy_ns;
     }
 }
 
 /// Drain the current per-span totals, resetting the map for the next cell.
-fn take_cell(totals: &Arc<Mutex<HashMap<String, u64>>>) -> HashMap<String, u64> {
+fn take_cell(totals: &Arc<Mutex<HashMap<&'static str, u64>>>) -> HashMap<&'static str, u64> {
     let mut guard = totals.lock().unwrap_or_else(PoisonError::into_inner);
     std::mem::take(&mut *guard)
 }
@@ -528,7 +528,7 @@ struct BenchContext<'a> {
     nonces: usize,
     backend: &'static str,
     device_name: String,
-    totals: Arc<Mutex<HashMap<String, u64>>>,
+    totals: Arc<Mutex<HashMap<&'static str, u64>>>,
 }
 
 /// `bench run` / `bench fold` entry point the binaries dispatch to.
@@ -598,7 +598,7 @@ fn run_fold(args: &FoldArgs) -> Result<(), BenchError> {
     let kern_rows =
         nsight::parse_nsys_kern_sum(&kern_csv).map_err(|e| BenchError::Fold(e.to_string()))?;
 
-    let per_sweep_ns = fold_per_sweep(args)?;
+    let per_sweep_ns = fold_per_sweep(args, &kern_rows)?;
     let ncu_metrics = args
         .ncu_csv
         .as_ref()
@@ -627,16 +627,12 @@ fn run_fold(args: &FoldArgs) -> Result<(), BenchError> {
 
 /// The two-point per-sweep derivation input, if `args` supplies a complete
 /// (hi CSV, sweeps-lo, sweeps-hi) triple; `None` skips the `sweep` overwrite.
-fn fold_per_sweep(args: &FoldArgs) -> Result<Option<u64>, BenchError> {
+fn fold_per_sweep(args: &FoldArgs, lo_rows: &[nsight::KernSum]) -> Result<Option<u64>, BenchError> {
     let (Some(hi_path), Some(sweeps_lo), Some(sweeps_hi)) =
         (&args.kern_sum_hi, args.sweeps_lo, args.sweeps_hi)
     else {
         return Ok(None);
     };
-    let lo_csv =
-        std::fs::read_to_string(&args.nsys_kern_sum).map_err(|e| BenchError::Io(e.to_string()))?;
-    let lo_rows =
-        nsight::parse_nsys_kern_sum(&lo_csv).map_err(|e| BenchError::Fold(e.to_string()))?;
     let hi_csv = std::fs::read_to_string(hi_path).map_err(|e| BenchError::Io(e.to_string()))?;
     let hi_rows =
         nsight::parse_nsys_kern_sum(&hi_csv).map_err(|e| BenchError::Fold(e.to_string()))?;

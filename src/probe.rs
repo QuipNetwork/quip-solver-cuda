@@ -249,53 +249,81 @@ fn render_probe_json(report: &ProbeReport<'_>) -> String {
     )
 }
 
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let mut padded = String::with_capacity(text.len().max(width));
+    padded.push_str(text);
+    let len = text.chars().count();
+    if len < width {
+        padded.extend(std::iter::repeat_n(' ', width - len));
+    }
+    padded
+}
+
 fn render_probe_text(report: &ProbeReport<'_>) -> String {
-    use std::fmt::Write as _;
     let mut out = String::new();
-    writeln!(out, "{}: SMs={} free_bytes={} usable_bytes={} instances={} per_instance_budget={} reads={} betas={MSA_DEFAULT_BETAS}",
-        report.name, report.limits.sm_count, report.limits.free_bytes, report.limits.usable_bytes(),
-        report.instance_count, report.per_instance_budget, report.reads).expect("writing to a String cannot fail");
-    writeln!(
-        out,
-        "{:<12} | {:<60} | {:<60} | {:<60} | {:<60}",
-        "Connectivity", "Binary", "Int8", "Int32", "Float32"
-    )
-    .expect("writing to a String cannot fail");
+    push_line(
+        &mut out,
+        &format!(
+            "{}: SMs={} free_bytes={} usable_bytes={} instances={} per_instance_budget={} reads={} betas={MSA_DEFAULT_BETAS}",
+            report.name,
+            report.limits.sm_count,
+            report.limits.free_bytes,
+            report.limits.usable_bytes(),
+            report.instance_count,
+            report.per_instance_budget,
+            report.reads
+        ),
+    );
+    push_line(
+        &mut out,
+        &format!(
+            "{:<12} | {:<60} | {:<60} | {:<60} | {:<60}",
+            "Connectivity", "Binary", "Int8", "Int32", "Float32"
+        ),
+    );
     for row in report.cells.chunks(4) {
-        write!(out, "{:<12}", connectivity_label(row[0].connectivity))
-            .expect("writing to a String cannot fail");
+        out.push_str(&pad_right(&connectivity_label(row[0].connectivity), 12));
         for cell in row {
-            write!(out, " | {:<60}", cell.summary()).expect("writing to a String cannot fail");
+            out.push_str(" | ");
+            out.push_str(&pad_right(&cell.summary(), 60));
         }
-        writeln!(out).expect("writing to a String cannot fail");
+        out.push('\n');
     }
-    writeln!(out, "Bytes per instance:").expect("writing to a String cannot fail");
-    writeln!(
-        out,
-        "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
-        "Connectivity", "Binary", "Int8", "Int32", "Float32"
-    )
-    .expect("writing to a String cannot fail");
-    for row in report.cells.chunks(4) {
-        writeln!(
-            out,
+    push_line(&mut out, "Bytes per instance:");
+    push_line(
+        &mut out,
+        &format!(
             "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
-            connectivity_label(row[0].connectivity),
-            row[0].per_instance_bytes,
-            row[1].per_instance_bytes,
-            row[2].per_instance_bytes,
-            row[3].per_instance_bytes
-        )
-        .expect("writing to a String cannot fail");
+            "Connectivity", "Binary", "Int8", "Int32", "Float32"
+        ),
+    );
+    for row in report.cells.chunks(4) {
+        push_line(
+            &mut out,
+            &format!(
+                "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
+                connectivity_label(row[0].connectivity),
+                row[0].per_instance_bytes,
+                row[1].per_instance_bytes,
+                row[2].per_instance_bytes,
+                row[3].per_instance_bytes
+            ),
+        );
     }
-    writeln!(
-        out,
-        "Slowdown: {}. Values marked (projected) extend the last timed value \
-         of their series to the probed limit. Unknown for other read counts or outside the \
-         calibrated range.",
-        report.slowdown_reference
-    )
-    .expect("writing to a String cannot fail");
+    push_line(
+        &mut out,
+        &format!(
+            "Slowdown: {}. Values marked (projected) extend the last timed value \
+             of their series to the probed limit. Unknown for other read counts or outside the \
+             calibrated range.",
+            report.slowdown_reference
+        ),
+    );
     out
 }
 

@@ -39,7 +39,7 @@ pub struct HostSpans {
 /// [`crate::nsight::fold_into`]) later overwrites `launch` with the measured
 /// `nsys` kernel-sum and `sweep` with the two-point derivation.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Public cell record takes identity, timings, and the model total separately.
 pub fn assemble_record(
     backend: &str,
     device: &str,
@@ -50,108 +50,75 @@ pub fn assemble_record(
     host: &HostSpans,
     model_total_ns: u64,
 ) -> BenchRecord {
-    RecordInputs {
-        backend,
-        device,
-        nonce,
-        topology_hash,
-        cfg,
-        dev,
-        host,
+    let mut rec = BenchRecord {
+        backend: backend.to_owned(),
+        device: device.to_owned(),
+        nonce: nonce.to_owned(),
+        topology_hash: topology_hash.to_owned(),
+        reads: cfg.reads,
+        sweeps: cfg.num_sweeps,
+        sweeps_per_beta: cfg.sweeps_per_beta,
+        nodes: cfg.nodes,
+        edges: cfg.edges,
         model_total_ns,
-    }
-    .build()
+        parts: timing_parts(cfg, dev, host),
+        metrics: vec![],
+        residual_ns: 0,
+    };
+    rec.finalize();
+    rec
 }
 
-struct RecordInputs<'a> {
-    backend: &'a str,
-    device: &'a str,
-    nonce: &'a str,
-    topology_hash: &'a str,
-    cfg: &'a CellConfig,
-    dev: &'a DeviceTimings,
-    host: &'a HostSpans,
-    model_total_ns: u64,
-}
-
-impl RecordInputs<'_> {
-    fn build(self) -> BenchRecord {
-        let Self {
-            backend,
-            device,
-            nonce,
-            topology_hash,
-            cfg,
-            dev,
-            host,
-            model_total_ns,
-        } = self;
-        let s_total = (cfg.num_betas * cfg.sweeps_per_beta).max(1);
-        let mut parts = vec![
-            Part::new(
-                "problem_setup",
-                Scope::Host,
-                host.problem_setup_ns,
-                1,
-                Source::Tracing,
-            ),
-            Part::new(
-                "beta_build",
-                Scope::Host,
-                host.beta_build_ns,
-                1,
-                Source::Tracing,
-            ),
-            Part::new("upload", Scope::Host, dev.upload_ns, 1, Source::CudaEvent),
-            Part::new(
-                "poll_wait",
-                Scope::Host,
-                dev.poll_wait_ns,
-                1,
-                Source::Tracing,
-            ),
-            Part::new(
-                "download",
-                Scope::Host,
-                dev.download_ns,
-                1,
-                Source::CudaEvent,
-            ),
-            Part::new(
-                "energy_score",
-                Scope::Host,
-                host.energy_score_ns,
-                cfg.reads,
-                Source::Tracing,
-            ),
-            Part::new("launch", Scope::Device, dev.kernel_ns, 1, Source::CudaEvent),
-            Part::new(
-                "sweep",
-                Scope::Device,
-                dev.kernel_ns,
-                s_total,
-                Source::CounterDerived,
-            ),
-        ];
-        if let Some(jit_ns) = host.jit_ns {
-            parts.push(Part::new("jit", Scope::Host, jit_ns, 1, Source::Tracing));
-        }
-        let mut rec = BenchRecord {
-            backend: backend.to_owned(),
-            device: device.to_owned(),
-            nonce: nonce.to_owned(),
-            topology_hash: topology_hash.to_owned(),
-            reads: cfg.reads,
-            sweeps: cfg.num_sweeps,
-            sweeps_per_beta: cfg.sweeps_per_beta,
-            nodes: cfg.nodes,
-            edges: cfg.edges,
-            model_total_ns,
-            parts,
-            metrics: vec![],
-            residual_ns: 0,
-        };
-        rec.finalize();
-        rec
+fn timing_parts(cfg: &CellConfig, dev: &DeviceTimings, host: &HostSpans) -> Vec<Part> {
+    let s_total = (cfg.num_betas * cfg.sweeps_per_beta).max(1);
+    let mut parts = vec![
+        Part::new(
+            "problem_setup",
+            Scope::Host,
+            host.problem_setup_ns,
+            1,
+            Source::Tracing,
+        ),
+        Part::new(
+            "beta_build",
+            Scope::Host,
+            host.beta_build_ns,
+            1,
+            Source::Tracing,
+        ),
+        Part::new("upload", Scope::Host, dev.upload_ns, 1, Source::CudaEvent),
+        Part::new(
+            "poll_wait",
+            Scope::Host,
+            dev.poll_wait_ns,
+            1,
+            Source::Tracing,
+        ),
+        Part::new(
+            "download",
+            Scope::Host,
+            dev.download_ns,
+            1,
+            Source::CudaEvent,
+        ),
+        Part::new(
+            "energy_score",
+            Scope::Host,
+            host.energy_score_ns,
+            cfg.reads,
+            Source::Tracing,
+        ),
+        Part::new("launch", Scope::Device, dev.kernel_ns, 1, Source::CudaEvent),
+        Part::new(
+            "sweep",
+            Scope::Device,
+            dev.kernel_ns,
+            s_total,
+            Source::CounterDerived,
+        ),
+    ];
+    if let Some(jit_ns) = host.jit_ns {
+        parts.push(Part::new("jit", Scope::Host, jit_ns, 1, Source::Tracing));
     }
+    parts
 }

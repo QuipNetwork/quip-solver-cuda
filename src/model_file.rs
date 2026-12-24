@@ -25,6 +25,28 @@ pub struct ModelFileError {
 ///
 /// # Errors
 /// Returns a path-bearing error for I/O failures or invalid model data.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use quip_solver_cuda::model_file::{read_model, write_model, RealModel};
+/// use quip_solver_cuda::IsingGraph;
+///
+/// let model = RealModel {
+///     graph: IsingGraph::new(vec![0.5, -0.25], vec![1.0], vec![(0, 1)]),
+///     offset: -1.0,
+/// };
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("roundtrip.qmodel");
+/// write_model(&path, &model)?;
+/// let restored = read_model(&path)?;
+/// assert_eq!(restored.graph.h, model.graph.h);
+/// assert_eq!(restored.graph.j, model.graph.j);
+/// assert_eq!(restored.offset.to_bits(), model.offset.to_bits());
+/// # Ok(())
+/// # }
+/// ```
 pub fn read_model(path: &Path) -> Result<RealModel, ModelFileError> {
     let bytes = std::fs::read(path).map_err(|e| file_error(path, e))?;
     parse_model(&bytes).map_err(|e| file_error(path, e))
@@ -107,9 +129,9 @@ struct EdgeList {
     j: Vec<f64>,
 }
 
-fn read_dense_edges(bytes: &mut &[u8], nodes: usize) -> Result<EdgeList, String> {
-    let mut edges = Vec::new();
-    let mut j = Vec::new();
+fn read_dense_edges(bytes: &mut &[u8], nodes: usize, couplers: usize) -> Result<EdgeList, String> {
+    let mut edges = Vec::with_capacity(couplers);
+    let mut j = Vec::with_capacity(couplers);
     for u in 0..nodes {
         for v in u + 1..nodes {
             edges.push((u, v));
@@ -139,7 +161,7 @@ fn parse_model(mut bytes: &[u8]) -> Result<RealModel, String> {
     }
     let h = read_fields(&mut bytes, header.nodes)?;
     let listed = if header.dense {
-        read_dense_edges(&mut bytes, header.nodes)?
+        read_dense_edges(&mut bytes, header.nodes, header.couplers)?
     } else {
         read_sparse_edges(&mut bytes, header.couplers)?
     };
@@ -173,6 +195,27 @@ fn validate_model(model: &RealModel) -> Result<(), String> {
 ///
 /// # Errors
 /// Returns a path-bearing error for I/O failures or invalid model data.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use quip_solver_cuda::model_file::{read_model, write_model, RealModel};
+/// use quip_solver_cuda::IsingGraph;
+///
+/// let model = RealModel {
+///     graph: IsingGraph::new(vec![0.5, -0.25], vec![1.0], vec![(0, 1)]),
+///     offset: -1.0,
+/// };
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("roundtrip.qmodel");
+/// write_model(&path, &model)?;
+/// let restored = read_model(&path)?;
+/// assert_eq!(restored.graph.edges, model.graph.edges);
+/// assert_eq!(restored.offset.to_bits(), model.offset.to_bits());
+/// # Ok(())
+/// # }
+/// ```
 pub fn write_model(path: &Path, model: &RealModel) -> Result<(), ModelFileError> {
     validate_model(model).map_err(|e| file_error(path, e))?;
     write_valid_model(path, model).map_err(|e| file_error(path, e))
@@ -235,6 +278,8 @@ fn write_valid_model(path: &Path, model: &RealModel) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence};
 
     fn model(dense: bool) -> RealModel {
         RealModel {
@@ -282,9 +327,10 @@ mod tests {
         let path = dir.path().join("truncated.qmodel");
         for dense in [false, true] {
             write_model(&path, &model(dense)).unwrap();
-            let bytes = std::fs::read(&path).unwrap();
-            for end in 0..bytes.len() {
-                std::fs::write(&path, &bytes[..end]).unwrap();
+            let full = std::fs::metadata(&path).unwrap().len();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            for end in (0..full).rev() {
+                file.set_len(end).unwrap();
                 let err = read_model(&path).unwrap_err().to_string();
                 assert!(err.contains(path.to_str().unwrap()), "{err}");
             }
@@ -300,5 +346,117 @@ mod tests {
         bytes[20..28].copy_from_slice(&2_u64.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();
         assert!(read_model(&path).unwrap_err().to_string().contains("dense"));
+    }
+
+    fn coeff() -> impl Strategy<Value = f64> {
+        (-16i16..=16).prop_map(|value| f64::from(value) / 8.0)
+    }
+
+    fn upper_pairs(nodes: usize) -> Vec<(usize, usize)> {
+        (0..nodes)
+            .flat_map(|u| (u + 1..nodes).map(move |v| (u, v)))
+            .collect()
+    }
+
+    fn model_from_parts(
+        pairs: Vec<(usize, usize)>,
+        keep: Vec<bool>,
+        h: Vec<f64>,
+        couplings: Vec<f64>,
+        offset: f64,
+        dense: bool,
+    ) -> RealModel {
+        let (edges, j) = if dense {
+            (pairs, couplings)
+        } else {
+            pairs
+                .into_iter()
+                .zip(couplings)
+                .zip(keep)
+                .filter_map(|((edge, coupling), kept)| kept.then_some((edge, coupling)))
+                .unzip()
+        };
+        RealModel {
+            graph: IsingGraph::new(h, j, edges),
+            offset,
+        }
+    }
+
+    fn valid_model(dense: bool) -> impl Strategy<Value = RealModel> {
+        (0usize..=5).prop_flat_map(move |nodes| {
+            let pairs = upper_pairs(nodes);
+            let count = pairs.len();
+            (
+                Just(pairs),
+                proptest::collection::vec(any::<bool>(), count),
+                proptest::collection::vec(coeff(), nodes),
+                proptest::collection::vec(coeff(), count),
+                coeff(),
+                Just(dense),
+            )
+                .prop_map(|(pairs, keep, h, couplings, offset, dense)| {
+                    model_from_parts(pairs, keep, h, couplings, offset, dense)
+                })
+        })
+    }
+
+    fn persist_off() -> ProptestConfig {
+        ProptestConfig {
+            failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+            ..ProptestConfig::default()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(persist_off())]
+
+        #[test]
+        fn generated_models_round_trip(original in prop_oneof![valid_model(false), valid_model(true)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("generated.qmodel");
+            write_model(&path, &original).unwrap();
+            let restored = read_model(&path).unwrap();
+            prop_assert_eq!(restored.graph.h, original.graph.h);
+            prop_assert_eq!(restored.graph.j, original.graph.j);
+            prop_assert_eq!(restored.graph.edges, original.graph.edges);
+            prop_assert_eq!(restored.offset.to_bits(), original.offset.to_bits());
+        }
+
+        #[test]
+        fn generated_prefixes_are_rejected(original in valid_model(false), cut in 0u64..4096) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prefix.qmodel");
+            write_model(&path, &original).unwrap();
+            let full = std::fs::metadata(&path).unwrap().len();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(cut % full).unwrap();
+            let err = read_model(&path).unwrap_err().to_string();
+            prop_assert!(err.contains(path.to_str().unwrap()));
+        }
+
+        #[test]
+        fn generated_trailing_bytes_are_rejected(original in valid_model(true)) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("trailing.qmodel");
+            write_model(&path, &original).unwrap();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes.push(0);
+            std::fs::write(&path, bytes).unwrap();
+            let err = read_model(&path).unwrap_err().to_string();
+            prop_assert!(err.contains("trailing"));
+        }
+
+        #[test]
+        fn generated_dense_counts_are_rejected(original in valid_model(true)) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dense-count.qmodel");
+            write_model(&path, &original).unwrap();
+            let mut bytes = std::fs::read(&path).unwrap();
+            let couplers = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
+            bytes[20..28].copy_from_slice(&couplers.wrapping_add(1).to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let err = read_model(&path).unwrap_err().to_string();
+            prop_assert!(err.contains("dense"));
+        }
     }
 }

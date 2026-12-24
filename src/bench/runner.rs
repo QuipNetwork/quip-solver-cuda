@@ -32,11 +32,11 @@ fn reject_foreign_kernel_flags(kernel: KernelKind, args: &RunArgs) -> Result<(),
     Ok(())
 }
 
-fn sweep_counts(args: &RunArgs) -> Vec<u64> {
+fn sweep_counts(args: &RunArgs) -> &[u64] {
     if args.sweeps.is_empty() {
-        vec![1024]
+        &[1024]
     } else {
-        args.sweeps.clone()
+        args.sweeps.as_slice()
     }
 }
 
@@ -70,7 +70,7 @@ pub(super) fn run_run(
             kernel,
             max_nodes,
             args,
-            &sweeps,
+            sweeps,
             &models,
             &totals,
         )
@@ -88,7 +88,7 @@ fn measure_grid(
     args: &RunArgs,
     sweeps: &[u64],
     models: &[BenchModel],
-    totals: &Arc<Mutex<HashMap<String, u64>>>,
+    totals: &Arc<Mutex<HashMap<&'static str, u64>>>,
 ) -> Result<(), BenchError> {
     // Open for the kernel actually being benched, at the requested
     // capacity: the defaulting `open` would compile SA at 5000 and reject
@@ -263,7 +263,7 @@ fn sample_model(
 struct MeasuredSample<'a> {
     best: Option<Metric>,
     dev: &'a DeviceTimings,
-    spans: &'a HashMap<String, u64>,
+    spans: &'a HashMap<&'static str, u64>,
     model_total_ns: u64,
 }
 
