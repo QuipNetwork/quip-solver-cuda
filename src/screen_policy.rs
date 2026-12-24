@@ -219,10 +219,13 @@ impl Selector {
         if !self.config.enabled {
             return Decision::Keep;
         }
-        let selection = self
-            .selections
-            .entry(key.clone())
-            .or_insert_with(|| Selection::new(self.config));
+        let selection = if let Some(selection) = self.selections.get_mut(key) {
+            selection
+        } else {
+            self.selections
+                .entry(key.clone())
+                .or_insert_with(|| Selection::new(self.config))
+        };
         if live_target.is_some_and(|target| energy_milli <= target) {
             selection.cutoff.observe(energy_milli as f64);
             return Decision::Keep;

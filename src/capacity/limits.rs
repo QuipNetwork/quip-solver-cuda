@@ -44,6 +44,22 @@ impl Connectivity {
     }
 }
 
+/// Largest `n` in `low..=high` for which `fits` stays true.
+///
+/// The search assumes `fits` is true on a prefix of the interval and false
+/// after that. Each step tests the upper midpoint.
+fn largest_fitting(mut low: usize, mut high: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
 /// Largest model for the selected kernel at the default beta count.
 #[must_use]
 pub fn max_model(
@@ -87,14 +103,7 @@ pub fn max_model(
             if kernel == KernelKind::Sa && !global_fits {
                 high = high.min(SA_DEFAULT_NODES);
             }
-            while low < high {
-                let mid = low + (high - low).div_ceil(2);
-                if at(mid) <= limits.usable_bytes() {
-                    low = mid;
-                } else {
-                    high = mid - 1;
-                }
-            }
+            low = largest_fitting(low, high, |mid| at(mid) <= limits.usable_bytes());
             if let Connectivity::Degree(d) = conn {
                 if low <= d {
                     low = 0;
@@ -154,14 +163,7 @@ pub fn msa_max_model(
             }
         }
     }
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        if at(mid) <= limits.usable_bytes() {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
+    low = largest_fitting(low, high, |mid| at(mid) <= limits.usable_bytes());
     if let Connectivity::Degree(d) = conn {
         if low <= d {
             low = 0;
@@ -221,25 +223,18 @@ fn msa_max_fitting(
     ceiling: usize,
     shape: impl Fn(usize) -> ModelShape,
 ) -> usize {
-    let mut low = 0;
-    let mut high = ceiling;
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        let footprint = msa_footprint(
+    largest_fitting(0, ceiling, |mid| {
+        msa_footprint(
             shape(mid),
             Precision::Binary,
             Storage::Sparse,
             reads,
             MSA_DEFAULT_BETAS,
             limits,
-        );
-        if footprint.total() <= limits.usable_bytes() {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    low
+        )
+        .total()
+            <= limits.usable_bytes()
+    })
 }
 
 /// Capacity used when `--max-nodes` is absent.

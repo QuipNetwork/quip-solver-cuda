@@ -25,10 +25,11 @@
 /// let topology = SelfFeedingTopology::build(&graph);
 /// // Proper coloring is an internal invariant of `build`; public surface is
 /// // the exact CSR layout produced by `fill_coefficients`.
-/// let (j_csr, h_i8) = fill_coefficients::<i8>(&topology, &graph, 1000).unwrap();
+/// let (j_csr, h_i8) = fill_coefficients::<i8>(&topology, &graph, 1000)?;
 /// assert_eq!(h_i8, vec![0, 0, 0, 0]);
 /// assert_eq!(j_csr.len(), 8); // 4 undirected edges × 2 directed halves
 /// assert!(j_csr.iter().all(|&v| v == 1));
+/// # Ok::<(), String>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct ColorBlocks {
@@ -91,10 +92,10 @@ fn color_in_order(n: usize, row_ptr: &[i32], col_ind: &[i32], order: &[usize]) -
     // `usize::MAX` = uncolored; colors otherwise in `0..n`.
     let mut color_of = vec![usize::MAX; n];
     let mut used = vec![false; n]; // reused scratch, cleared per node
+    let mut touched: Vec<usize> = Vec::new();
     for &node in order {
         let start = row_ptr[node] as usize;
         let end = row_ptr[node + 1] as usize;
-        let mut touched: Vec<usize> = Vec::with_capacity(end - start);
         for &nbr in &col_ind[start..end] {
             // nbr is a node id written by build; always in 0..n.
             let c = color_of[nbr as usize];
@@ -108,7 +109,7 @@ fn color_in_order(n: usize, row_ptr: &[i32], col_ind: &[i32], order: &[usize]) -
             c += 1;
         }
         color_of[node] = c;
-        for t in touched {
+        for t in touched.drain(..) {
             used[t] = false;
         }
     }

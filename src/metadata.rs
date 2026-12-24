@@ -48,12 +48,10 @@ mod tests {
 
     #[test]
     fn reads_kind_and_length_as_little_endian() {
-        let mut buf = 1u16.to_le_bytes().to_vec();
-        buf.extend_from_slice(&0x0201u16.to_le_bytes());
-        buf.extend_from_slice(&4u32.to_le_bytes());
-        buf.extend_from_slice(b"abcd");
-        assert_eq!(buf[2..4], [0x01, 0x02]);
-        assert_eq!(buf[4..8], [0x04, 0x00, 0x00, 0x00]);
+        // One section, kind 0x0201, length 4, payload "abcd".
+        let buf = [
+            0x01, 0x00, 0x01, 0x02, 0x04, 0x00, 0x00, 0x00, b'a', b'b', b'c', b'd',
+        ];
         assert_eq!(section(&buf, 0x0201), Some(&b"abcd"[..]));
         assert_eq!(section(&buf, 0x0102), None);
     }
@@ -89,5 +87,62 @@ mod tests {
         broken.extend_from_slice(&4u32.to_le_bytes());
         broken.extend_from_slice(b"nope");
         assert_eq!(section(&broken, 4), None);
+    }
+
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, FileFailurePersistence};
+
+    fn proptest_config() -> Config {
+        Config::with_failure_persistence(FileFailurePersistence::Off)
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config())]
+
+        #[test]
+        fn valid_framed_sections_return_the_first_payload(
+            sections in prop::collection::vec(
+                (any::<u16>(), prop::collection::vec(any::<u8>(), 0..=32)),
+                0..=6,
+            )
+        ) {
+            let pairs: Vec<(u16, &[u8])> = sections.iter().map(|(kind, payload)| (*kind, payload.as_slice())).collect();
+            let buf = frame(&pairs);
+            let mut seen = std::collections::BTreeSet::new();
+            for (kind, payload) in &sections {
+                if seen.insert(*kind) {
+                    prop_assert_eq!(section(&buf, *kind), Some(payload.as_slice()));
+                }
+            }
+        }
+
+        #[test]
+        fn a_truncated_payload_is_absent(
+            kind in any::<u16>(),
+            payload in prop::collection::vec(any::<u8>(), 1..=32),
+        ) {
+            let buf = frame(&[(kind, payload.as_slice())]);
+            let short = &buf[..buf.len() - 1];
+            prop_assert_eq!(section(short, kind), None);
+        }
+
+        #[test]
+        fn the_first_matching_section_wins(
+            kind in any::<u16>(),
+            other in any::<u16>(),
+            prefix in prop::collection::vec(any::<u8>(), 0..=16),
+            first in prop::collection::vec(any::<u8>(), 0..=16),
+            second in prop::collection::vec(any::<u8>(), 0..=16),
+        ) {
+            prop_assume!(other != kind);
+            prop_assume!(first != second);
+            let buf = frame(&[
+                (other, prefix.as_slice()),
+                (kind, first.as_slice()),
+                (kind, second.as_slice()),
+            ]);
+            prop_assert_eq!(section(&buf, kind), Some(first.as_slice()));
+            prop_assert_eq!(section(&buf, other), Some(prefix.as_slice()));
+        }
     }
 }

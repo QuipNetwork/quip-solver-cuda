@@ -465,14 +465,16 @@ mod governor_tests {
         // NVML buffers every sample since `last_seen`; a neighbour steady at
         // 30% must read as 30, not as the sum of its buffered samples.
         let mut last_seen = 0;
+        // Timestamp order of PID 7 is util 10, then 30, then 20. The newest
+        // value is 20. The first and last PID 7 samples are different values.
         let samples = [
-            sample(7, 10, 30),
             sample(7, 20, 30),
-            sample(7, 30, 30),
+            sample(7, 30, 20),
+            sample(7, 10, 10),
             sample(42, 30, 60),
         ];
 
-        assert_eq!(foreign_sm_util(&samples, 42, &mut last_seen), 30);
+        assert_eq!(foreign_sm_util(&samples, 42, &mut last_seen), 20);
         assert_eq!(last_seen, 30, "last_seen advances past every sample read");
     }
 
@@ -525,12 +527,12 @@ mod governor_tests {
 
     #[test]
     fn never_throttles_while_not_yielding() {
-        let gov = UtilGovernor::start(TEST_BUS_ID, 1, false);
-        // Plant a sample far above the ceiling. On a host with NVML the poll
-        // thread may overwrite it with 0, but either way `should_throttle`
-        // short-circuits on the yielding flag, so the assertion holds under
-        // every interleaving.
-        gov.knobs.last_util.store(100, Ordering::Relaxed);
+        let mut gov = UtilGovernor::start(TEST_BUS_ID, 50, false);
+        gov.stop();
+        gov.knobs.last_util.store(10, Ordering::Relaxed);
+        gov.knobs.last_foreign_util.store(90, Ordering::Relaxed);
         assert!(!gov.should_throttle());
+        gov.reconfigure(50, true);
+        assert!(gov.should_throttle());
     }
 }

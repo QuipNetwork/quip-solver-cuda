@@ -174,8 +174,11 @@ pub fn route_storage(
             if shape.nodes < 2 || shape.nodes > MSA_DENSE_MAX_NODES {
                 return Storage::Sparse;
             }
+            // Dense routing only sees 2..=46_340 nodes. Pair and coupler counts
+            // in that band are below 2^53, so both casts are exact.
             #[allow(clippy::cast_precision_loss)]
             let max_pairs = (shape.nodes as f64) * ((shape.nodes - 1) as f64) * 0.5;
+            // Same bound: `couplers` on a graph this small cannot exceed 2^53.
             #[allow(clippy::cast_precision_loss)]
             let density = (shape.couplers as f64) / max_pairs;
             if shape.nodes >= MSA_DENSE_MIN_NODES && density >= msa_dense_speed_crossover(precision)

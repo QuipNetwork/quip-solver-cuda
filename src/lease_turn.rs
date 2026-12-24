@@ -114,8 +114,8 @@ impl Drop for Turn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn turns_are_granted_in_join_order() {
@@ -144,21 +144,32 @@ mod tests {
     fn release_wakes_a_blocked_waiter() {
         let turns = Arc::new(LeaseTurns::default());
         let mut first = turns.join();
-        let started = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ready = Arc::new(Mutex::new(Some(ready_tx)));
         let waiter = {
             let turns = Arc::clone(&turns);
-            let started = Arc::clone(&started);
             std::thread::spawn(move || {
                 let second = turns.join();
-                started.store(true, Ordering::Release);
-                second.wait(|| false)
+                let acquired = second.wait(|| {
+                    if let Some(tx) = ready.lock().unwrap().take() {
+                        tx.send(()).expect("readiness observer stays open");
+                    }
+                    false
+                });
+                done_tx
+                    .send(acquired)
+                    .expect("completion observer stays open");
             })
         };
-        while !started.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the second lease reached its blocked turn");
         first.release();
         first.release();
-        assert!(waiter.join().unwrap());
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the waiter finished"));
+        waiter.join().unwrap();
     }
 }

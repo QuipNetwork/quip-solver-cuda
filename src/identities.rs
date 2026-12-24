@@ -130,12 +130,15 @@ pub fn cuda_msa_identity_at(
     max_nodes: Option<usize>,
 ) -> BackendIdentity {
     let reads = capacity::max_reads(KernelKind::Msa, limits);
-    let nodes = capacity::msa_max_nodes(limits, reads).min(
-        max_nodes
-            .unwrap_or(usize::MAX)
-            .max(capacity::MSA_DEFAULT_NODES),
+    let nodes = capacity::advertised_nodes(
+        KernelKind::Msa,
+        max_nodes.unwrap_or(usize::MAX),
+        Some(limits),
     );
-    let mut identity = cuda_msa_identity(nodes, capacity::msa_max_couplers(limits, reads));
+    let mut identity = cuda_msa_identity(
+        nodes,
+        capacity::advertised_couplers(KernelKind::Msa, limits),
+    );
     identity.adapt = cuda_msa_adapt(u32::try_from(reads).unwrap_or(128));
     identity
 }

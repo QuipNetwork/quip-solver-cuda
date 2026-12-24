@@ -44,9 +44,10 @@ fn scaled<T: TryFrom<i64>>(v: f64, scale_milli: i64) -> Result<T, String> {
 ///
 /// let graph = IsingGraph::new(vec![1.0, -1.0], vec![5.0], vec![(0, 1)]);
 /// let topology = SelfFeedingTopology::build(&graph);
-/// let (j_csr, h) = fill_coefficients::<i8>(&topology, &graph, 1000).unwrap();
+/// let (j_csr, h) = fill_coefficients::<i8>(&topology, &graph, 1000)?;
 /// assert_eq!(h, vec![1, -1]);
 /// assert_eq!(j_csr, vec![5, 5]); // both directed halves
+/// # Ok::<(), String>(())
 /// ```
 pub fn fill_coefficients<T>(
     topology: &SelfFeedingTopology,

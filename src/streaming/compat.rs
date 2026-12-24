@@ -28,12 +28,6 @@ pub(super) struct SessionKey {
     kernel: KernelKind,
 }
 
-/// Arithmetic validated for one admitted job.
-#[derive(Clone, Copy)]
-pub(super) struct JobPlan {
-    pub(super) arithmetic: SessionArithmetic,
-}
-
 impl SessionKey {
     pub(super) fn seed(
         job: &StreamJob,
@@ -85,21 +79,19 @@ impl SessionKey {
         )
     }
 
-    pub(super) fn plan_for(&self, job: &StreamJob) -> Result<JobPlan, String> {
-        coefficients::plan(self.kernel, &job.graph).map(|coefficients| JobPlan {
-            arithmetic: SessionArithmetic {
-                coefficients,
-                msa_lane: self.plan.msa_lane,
-            },
+    pub(super) fn plan_for(&self, job: &StreamJob) -> Result<SessionArithmetic, String> {
+        coefficients::plan(self.kernel, &job.graph).map(|coefficients| SessionArithmetic {
+            coefficients,
+            msa_lane: self.plan.msa_lane,
         })
     }
 
-    pub(super) fn matches(&self, job: &StreamJob, plan: JobPlan) -> bool {
+    pub(super) fn matches(&self, job: &StreamJob, plan: SessionArithmetic) -> bool {
         self.n == job.graph.h.len()
             && self.edges == job.graph.edges
             && self.num_sweeps == job.params.num_sweeps
             && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
-            && self.plan == plan.arithmetic
+            && self.plan == plan
             && job.params.num_reads.max(1) <= self.reads_per_nonce
     }
 

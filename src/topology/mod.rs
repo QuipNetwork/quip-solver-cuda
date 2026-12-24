@@ -67,11 +67,12 @@ impl SelfFeedingTopology {
     /// );
     /// let topology = SelfFeedingTopology::build(&graph);
     /// // Fields are crate-private; the public check is fill_coefficients output shape.
-    /// let (j_csr, h_i8) = fill_coefficients::<i8>(&topology, &graph, 1000).unwrap();
+    /// let (j_csr, h_i8) = fill_coefficients::<i8>(&topology, &graph, 1000)?;
     /// assert_eq!(h_i8, vec![1, -1, 0]);
     /// assert_eq!(j_csr.len(), 4); // two undirected edges, both directions
     /// assert_eq!(j_csr.iter().filter(|&&v| v == 2).count(), 2);
     /// assert_eq!(j_csr.iter().filter(|&&v| v == -3).count(), 2);
+    /// # Ok::<(), String>(())
     /// ```
     ///
     /// Host-side adjacency is built entirely in `usize`. Casts to `i32`/`u32`
@@ -102,14 +103,14 @@ impl SelfFeedingTopology {
         }
 
         let mut row_ptr = vec![0i32; n + 1];
-        let mut col_ind = Vec::new();
+        let mut col_ind = Vec::with_capacity(adj.iter().map(Vec::len).sum());
         // (0, 0) for an edge with an out-of-range endpoint: never read,
         // since `fill_coefficients` skips those edges too (matches the guard above).
         let mut edge_pos = vec![(0u32, 0u32); graph.edges.len()];
-        for i in 0..n {
+        for (row, nbrs) in row_ptr[..n].iter_mut().zip(adj) {
             // Pack kernel ABI: host length/index → i32/u32 at write boundary.
-            row_ptr[i] = col_ind.len() as i32;
-            for &(nbr, k, is_forward) in &adj[i] {
+            *row = col_ind.len() as i32;
+            for (nbr, k, is_forward) in nbrs {
                 let pos = col_ind.len() as u32;
                 col_ind.push(nbr as i32);
                 if is_forward {

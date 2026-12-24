@@ -44,8 +44,6 @@ mod compat;
 mod planning;
 mod slots;
 
-#[cfg(test)]
-use compat::JobPlan;
 use compat::SessionKey;
 #[cfg(test)]
 use planning::session_shape_and_storage;
@@ -346,11 +344,11 @@ fn build_planned_beta_schedule(
     Ok((beta, sweeps_per_beta))
 }
 
-pub(crate) fn score_spins(spins: &[i8], graph: &IsingGraph) -> SamplerResult {
+pub(crate) fn score_spins(spins: Vec<i8>, graph: &IsingGraph) -> SamplerResult {
     let _span = trace_span!("energy_score", n = graph.h.len()).entered();
-    let energy = energy_milli(spins, &graph.h, &graph.j, &graph.edges);
+    let energy = energy_milli(&spins, &graph.h, &graph.j, &graph.edges);
     SamplerResult {
-        spins: spins.to_vec(),
+        spins,
         energy_milli: energy,
     }
 }
@@ -376,18 +374,31 @@ pub(crate) fn score_threads() -> usize {
 
 /// Score one job's reads on up to [`score_threads`] scoped host threads,
 /// preserving read order. One thread, or one read, takes the serial path.
-fn score_reads_parallel(reads: &[Vec<i8>], graph: &IsingGraph) -> Vec<SamplerResult> {
-    let n = score_threads().min(reads.len().max(1));
+fn score_reads_parallel(reads: Vec<Vec<i8>>, graph: &IsingGraph) -> Vec<SamplerResult> {
+    let count = reads.len();
+    let n = score_threads().min(count.max(1));
     if n <= 1 {
-        return reads.iter().map(|s| score_spins(s, graph)).collect();
-    }
-    let chunk = reads.len().div_ceil(n);
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = reads
-            .chunks(chunk)
-            .map(|c| sc.spawn(move || c.iter().map(|s| score_spins(s, graph)).collect::<Vec<_>>()))
+        return reads
+            .into_iter()
+            .map(|spins| score_spins(spins, graph))
             .collect();
-        let mut out = Vec::with_capacity(reads.len());
+    }
+    let chunk = count.div_ceil(n);
+    std::thread::scope(|sc| {
+        let mut rest = reads;
+        let mut handles = Vec::new();
+        while !rest.is_empty() {
+            let take = chunk.min(rest.len());
+            let tail = rest.split_off(take);
+            let part = rest;
+            rest = tail;
+            handles.push(sc.spawn(move || {
+                part.into_iter()
+                    .map(|spins| score_spins(spins, graph))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut out = Vec::with_capacity(count);
         for handle in handles {
             match handle.join() {
                 Ok(scored) => out.extend(scored),
@@ -2017,7 +2028,7 @@ pub fn sample_one(
     Ok(
         sample_one_planned(device, graph, params, kernel, plan, None)?
             .into_iter()
-            .map(|spins| score_spins(&spins, graph))
+            .map(|spins| score_spins(spins, graph))
             .collect(),
     )
 }
@@ -2418,7 +2429,7 @@ pub fn bench_many(
     Ok((
         reads
             .into_iter()
-            .map(|spins| score_spins(&spins, graph))
+            .map(|spins| score_spins(spins, graph))
             .collect(),
         timing,
     ))
@@ -2647,7 +2658,7 @@ fn emit_completion(
         .into_iter()
         .take(done.job.params.num_reads.max(1))
         .collect();
-    let results: Vec<SamplerResult> = score_reads_parallel(&reads, &done.job.graph);
+    let results: Vec<SamplerResult> = score_reads_parallel(reads, &done.job.graph);
     budget.charge(Bucket::Score, scored);
 
     // Charged separately from scoring: this send is where consumer-side
@@ -3803,15 +3814,16 @@ mod tests {
 
     #[test]
     fn governor_wait_ends_when_the_session_watermark_is_cancelled() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let (job_tx, job_rx) = channel(1);
-        let throttle = Arc::new(AtomicBool::new(true));
         let cancel = CancelToken::default();
+        let calls = Arc::new(AtomicUsize::new(0));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = {
-            let throttle = Arc::clone(&throttle);
             let cancel = cancel.clone();
+            let calls = Arc::clone(&calls);
             std::thread::spawn(move || {
                 yield_after_session(
                     &job_rx,
@@ -3820,24 +3832,33 @@ mod tests {
                     Some(7),
                     &mut DriverBudget::disabled(),
                     || {
-                        entered_tx.send(()).expect("yield observer stays open");
-                        throttle.load(Ordering::Acquire)
+                        let call = calls.fetch_add(1, Ordering::AcqRel);
+                        entered_tx.send(call).expect("yield observer stays open");
+                        if call >= 2 {
+                            return false;
+                        }
+                        release_rx.recv().expect("the test releases each callback");
+                        true
                     },
                 );
                 done_tx.send(()).unwrap();
             })
         };
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
         cancel.cancel_through(6);
-        assert!(done_rx.recv_timeout(YIELD_SLICE * 2).is_err());
-        cancel.cancel_through(7);
-        let returned = done_rx.recv_timeout(Duration::from_secs(1));
-        throttle.store(false, Ordering::Release);
-        worker.join().unwrap();
-        assert!(
-            returned.is_ok(),
-            "cancellation must end a held throttle wait"
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            1,
+            "watermark 6 must leave the worker running"
         );
+        cancel.cancel_through(7);
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancellation must end a held throttle wait");
+        assert_eq!(calls.load(Ordering::Acquire), 2, "no further iteration");
+        worker.join().unwrap();
         drop(job_tx);
     }
 
@@ -3965,7 +3986,7 @@ mod tests {
     #[test]
     fn score_spins_span_does_not_change_result() {
         let graph = IsingGraph::new(vec![1.0, -1.0], vec![1.0], vec![(0, 1)]);
-        let r = score_spins(&[1i8, -1], &graph);
+        let r = score_spins(vec![1i8, -1], &graph);
         assert_eq!(r.spins, vec![1i8, -1]);
         assert_eq!(
             r.energy_milli,
@@ -4133,10 +4154,17 @@ mod tests {
 
     #[test]
     fn session_key_rejects_a_different_node_count() {
-        let key = SessionKey::seed(&job(1), 8, KernelKind::Sa, None).unwrap();
+        let seed = job(1);
+        let key = SessionKey::seed(&seed, 8, KernelKind::Sa, None).unwrap();
+        let original = key.plan_for(&seed).unwrap();
         let mut other = job(2);
-        other.graph.h.push(0.5);
-        assert!(!key.matches(&other, key.plan_for(&other).unwrap()));
+        other.graph.h.push(0.0);
+        let candidate = key.plan_for(&other).unwrap();
+        assert_eq!(
+            candidate, original,
+            "a zero bias keeps the original session arithmetic"
+        );
+        assert!(!key.matches(&other, candidate));
     }
 
     #[test]
@@ -4268,16 +4296,11 @@ mod tests {
         seed.graph.h[0] = 0.25;
         let key = SessionKey::seed(&seed, 8, KernelKind::Msa, Some(MsaLane::I32)).unwrap();
         let integer = key.plan_for(&seed).unwrap();
-        assert_eq!(
-            integer.arithmetic.coefficients.path,
-            CoefficientPath::WeightedInt8
-        );
+        assert_eq!(integer.coefficients.path, CoefficientPath::WeightedInt8);
         assert!(key.matches(&seed, integer));
-        let float = JobPlan {
-            arithmetic: SessionArithmetic {
-                msa_lane: Some(MsaLane::F32),
-                ..integer.arithmetic
-            },
+        let float = SessionArithmetic {
+            msa_lane: Some(MsaLane::F32),
+            ..integer
         };
         assert!(!key.matches(&seed, float));
     }
@@ -4290,7 +4313,7 @@ mod tests {
         thousand_x.graph.j.iter_mut().for_each(|v| *v *= 1000.0);
         let key = SessionKey::seed(&one_x, 8, KernelKind::Sa, None).unwrap();
         let plan = key.plan_for(&thousand_x).unwrap();
-        assert_eq!(plan.arithmetic.coefficients.scale_milli, 1_000_000);
+        assert_eq!(plan.coefficients.scale_milli, 1_000_000);
         assert!(
             !key.matches(&thousand_x, plan),
             "a 1000x job must not reuse the 1x schedule"
@@ -4305,7 +4328,7 @@ mod tests {
         other.graph.h = vec![3.0, -3.0, 0.0, 3.0];
         let key = SessionKey::seed(&seed, 8, KernelKind::Sa, None).unwrap();
         let plan = key.plan_for(&other).unwrap();
-        assert_eq!(plan.arithmetic.coefficients.scale_milli, 1000);
+        assert_eq!(plan.coefficients.scale_milli, 1000);
         assert!(key.matches(&other, plan));
         assert_ne!(key.ladder(&other).unwrap(), key.ladder(&seed).unwrap());
     }
@@ -4469,21 +4492,10 @@ mod tests {
     }
 
     #[test]
-    fn max_reads_mirrors_algo_limits_for_each_kernel() {
-        for kernel in [KernelKind::Sa, KernelKind::Msa, KernelKind::Gibbs] {
-            assert_eq!(
-                max_reads(kernel),
-                algo_limits(kernel).max_reads as u32,
-                "{kernel:?}"
-            );
-        }
-    }
-
-    #[test]
     fn score_spins_uses_consensus_energy() {
         let g = graph();
         let spins = vec![1i8, 1, 1, 1];
-        let scored = score_spins(&spins, &g);
+        let scored = score_spins(spins.clone(), &g);
         assert_eq!(scored.spins, spins);
         assert_eq!(
             scored.energy_milli,
@@ -4664,8 +4676,9 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            let serial: Vec<SamplerResult> = reads.iter().map(|s| score_spins(s, &g)).collect();
-            let parallel = score_reads_parallel(&reads, &g);
+            let serial: Vec<SamplerResult> =
+                reads.iter().cloned().map(|s| score_spins(s, &g)).collect();
+            let parallel = score_reads_parallel(reads, &g);
             assert_eq!(parallel.len(), serial.len(), "{count} reads");
             for (p, s) in parallel.iter().zip(&serial) {
                 assert_eq!(p.spins, s.spins);

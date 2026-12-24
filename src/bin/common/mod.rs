@@ -7,9 +7,9 @@ use std::process::ExitCode;
 
 use quip_solver_core::CommonArgs;
 
-use crate::cuda_device::device_label_mismatch;
-use crate::kernel::KernelKind;
-use crate::probe::open_and_print;
+use quip_solver_cuda::cuda_device::device_label_mismatch;
+use quip_solver_cuda::kernel::KernelKind;
+use quip_solver_cuda::probe::open_and_print;
 
 /// Install the process log sink from `RUST_LOG`, or from `log_level`.
 ///

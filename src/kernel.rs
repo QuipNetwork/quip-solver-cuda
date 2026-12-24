@@ -91,8 +91,5 @@ mod tests {
             KernelKind::Gibbs.name(),
         ];
         assert_eq!(names, ["sa", "msa", "gibbs"]);
-        for name in names {
-            assert!(name.bytes().all(|b| b.is_ascii_lowercase()), "{name}");
-        }
     }
 }

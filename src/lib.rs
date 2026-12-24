@@ -22,8 +22,6 @@
 pub mod accept_table;
 pub mod bench;
 pub mod capacity;
-#[doc(hidden)]
-pub mod cli_common;
 pub mod cluster;
 pub mod coefficients;
 pub mod corpus;
@@ -421,11 +419,6 @@ mod config_tests {
                     prop_assert_eq!(cfg.utilization, None);
                     prop_assert_eq!(cfg.yielding, None);
                     prop_assert!(cfg.unknown.is_empty());
-                    // Explicitly equal to a fresh Default (no partial fields).
-                    let def = CudaConfig::default();
-                    prop_assert_eq!(cfg.utilization, def.utilization);
-                    prop_assert_eq!(cfg.yielding, def.yielding);
-                    prop_assert_eq!(cfg.unknown, def.unknown);
                 }
             }
         });

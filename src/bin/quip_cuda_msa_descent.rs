@@ -12,9 +12,9 @@ use clap::{Parser, Subcommand};
 use quip_solver_core::{run, CommonArgs};
 use quip_solver_cuda::bench::{run_bench, BenchAction};
 use quip_solver_cuda::capacity::{resolve, MSA_DEFAULT_NODES};
-use quip_solver_cuda::cli_common::{
-    default_miner_id, install_logging, probe_capacity, warn_device_label,
-};
+#[path = "common/mod.rs"]
+mod cli_common;
+use cli_common::{default_miner_id, install_logging, probe_capacity, warn_device_label};
 use quip_solver_cuda::descent::MsaDescentSampler;
 use quip_solver_cuda::headless::{
     config_invalid, open_unless_capabilities, run_unopened, HEADLESS_LIMITS,

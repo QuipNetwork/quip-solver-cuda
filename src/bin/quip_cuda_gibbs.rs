@@ -7,9 +7,9 @@ use clap::{Parser, Subcommand};
 use quip_solver_core::{run, BackendIdentity, CommonArgs};
 use quip_solver_cuda::bench::{run_bench, BenchAction};
 use quip_solver_cuda::capacity::{advertised_couplers, advertised_nodes, DeviceLimits};
-use quip_solver_cuda::cli_common::{
-    default_miner_id, install_logging, probe_capacity, warn_device_label,
-};
+#[path = "common/mod.rs"]
+mod cli_common;
+use cli_common::{default_miner_id, install_logging, probe_capacity, warn_device_label};
 use quip_solver_cuda::headless::{open_unless_capabilities, run_unopened, HEADLESS_LIMITS};
 use quip_solver_cuda::nvml_gov::UtilGovernor;
 use quip_solver_cuda::{cuda_gibbs_identity, CudaSampler, KernelKind};

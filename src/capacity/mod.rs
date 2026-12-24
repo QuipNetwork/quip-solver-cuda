@@ -8,9 +8,25 @@ mod footprints;
 mod limits;
 mod resources;
 
-pub use footprints::*;
-pub use limits::*;
-pub use resources::*;
+pub use footprints::{
+    cluster_footprint, dipolar_footprint, flow_loop_footprint, footprint, gibbs_footprint,
+    gibbs_shared_spins, msa_dense_speed_crossover, msa_device_reads, msa_dynamic_shared_bytes,
+    msa_footprint, msa_one_block_shared_floor, msa_per_instance_budget, msa_shared_bytes,
+    msa_shared_spins, msa_spill_words, msa_weighted_lane, msa_words, route_storage, sa_footprint,
+    ClusterShape, CLUSTER_DYNAMIC_PADDING, CLUSTER_SHARED_BYTES_PER_NODE,
+    CLUSTER_STATIC_SHARED_BYTES, CLUSTER_THREADS, GIBBS_DEFAULT_NODES, GIBBS_STATIC_SHARED_BYTES,
+    MSA_DEFAULT_BETAS, MSA_DEFAULT_NODES, MSA_DENSE_MIN_NODES, MSA_FIXED_SHARED_BYTES,
+    MSA_JOB_MAX_READS, MSA_LANES, MSA_MAX_DEGREE, MSA_MAX_READS, MSA_REPLICA_WORDS,
+    MSA_SESSION_MAX_WORDS, MSA_STATIC_SHARED_BYTES, MSA_THREADS_PER_NONCE, MSA_UNIT_MAX_DEGREE,
+};
+pub use limits::{
+    advertised_couplers, advertised_nodes, default_nodes, max_model, max_reads, msa_max_couplers,
+    msa_max_model, msa_max_nodes, resolve, Connectivity,
+};
+pub use resources::{
+    instances, BudgetResource, CapacityError, DeviceLimits, Footprint, ModelShape, Precision,
+    Storage, MEMORY_HEADROOM_DEN, MEMORY_HEADROOM_NUM, SA_DEFAULT_NODES, SA_THREADS_PER_NONCE,
+};
 
 pub(crate) use footprints::{
     gibbs_footprint_with_shared_cap, msa_footprint_with_shared_cap, msa_spin_layout,
@@ -19,6 +35,7 @@ pub(crate) use footprints::{
 
 #[cfg(test)]
 mod tests {
+    use super::resources::POOL_ALLOWANCE_BYTES;
     use super::*;
 
     #[test]

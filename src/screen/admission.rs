@@ -79,7 +79,7 @@ impl Default for ScreenParams {
 
 #[derive(Debug)]
 pub(in crate::screen) struct ScreenTopology {
-    pub(in crate::screen) edges: Vec<(usize, usize)>,
+    pub(in crate::screen) edges: std::sync::Arc<[(usize, usize)]>,
     /// `n * MAX_DEGREE` entries `neighbour << 16 | edge`, `u32::MAX` = none.
     pub(in crate::screen) adj: Vec<u32>,
     pub(in crate::screen) color_starts: Vec<i32>,
@@ -211,7 +211,7 @@ fn shape_from_packed(
     let topo = SelfFeedingTopology::build(&unit_graph);
     ScreenShape {
         topo: ScreenTopology {
-            edges: edges.to_vec(),
+            edges: std::sync::Arc::clone(&unit_graph.edges),
             adj,
             color_starts: topo.colors.starts,
             color_counts: topo.colors.counts,
@@ -272,7 +272,7 @@ mod tests {
         let mut view = ring(6);
         view.edges.rotate_left(3);
         let shape = check(&view).unwrap();
-        assert_eq!(shape.topo.edges, view.edges);
+        assert_eq!(shape.topo.edges.as_ref(), view.edges.as_slice());
         for v in 0..6 {
             let row = &shape.topo.adj[v * MAX_DEGREE..(v + 1) * MAX_DEGREE];
             let used: Vec<u32> = row.iter().copied().filter(|&e| e != u32::MAX).collect();

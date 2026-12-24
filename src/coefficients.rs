@@ -280,18 +280,23 @@ mod tests {
     use quip_solver_core::IsingGraph;
 
     #[test]
-    fn gibbs_plans_wide_for_wide_coefficients() {
+    fn wide_coefficients_use_the_wide_path() {
         let g = graph(vec![0.0; 3], vec![1.0, 0.001], vec![(0, 1), (1, 2)]);
-        assert_eq!(
-            plan(KernelKind::Gibbs, &g).unwrap().path,
-            CoefficientPath::Wide
-        );
+        for kind in [KernelKind::Gibbs, KernelKind::Sa] {
+            assert_eq!(
+                plan(kind, &g).unwrap().path,
+                CoefficientPath::Wide,
+                "{kind:?} with J = [1.0, 0.001]"
+            );
+        }
     }
 
     #[test]
-    fn gibbs_mining_refuses_off_grid() {
+    fn off_grid_plans_are_refused() {
         let g = graph(vec![0.0001, 0.0], vec![1.0], vec![(0, 1)]);
-        assert!(plan(KernelKind::Gibbs, &g).is_err());
+        for kind in [KernelKind::Gibbs, KernelKind::Sa] {
+            assert!(plan(kind, &g).is_err(), "{kind:?} accepted h = 0.0001");
+        }
     }
 
     #[test]
@@ -347,14 +352,14 @@ mod tests {
 
     #[test]
     fn gibbs_routes_unit_rows_past_float_exactness_to_wide() {
-        let unit = |leaves| {
-            let edges = (1..=leaves).map(|leaf| (0, leaf)).collect();
-            graph(vec![0.0; leaves + 1], vec![1.0; leaves], edges)
-        };
-        // Hub field 2^24 - 1 stays on the mining int8 path; 2^24 does not.
-        let below = plan(KernelKind::Gibbs, &unit((1 << 24) - 1)).unwrap();
-        assert_eq!(below.path, CoefficientPath::Int8);
-        let above = plan(KernelKind::Gibbs, &unit(1 << 24)).unwrap();
+        // Hub field 2^24 does not fit the mining int8 path. Drop the last
+        // edge to check the 2^24 - 1 boundary on the same vectors.
+        let leaves = 1usize << 24;
+        let h = vec![0.0; leaves + 1];
+        let j = vec![1.0; leaves];
+        let edges: Vec<(usize, usize)> = (1..=leaves).map(|leaf| (0, leaf)).collect();
+        let wide = graph(h, j, edges);
+        let above = plan(KernelKind::Gibbs, &wide).unwrap();
         assert_eq!(
             above,
             CoefficientPlan {
@@ -362,6 +367,13 @@ mod tests {
                 scale_milli: 1000
             }
         );
+        let edges = wide.edges[..wide.edges.len() - 1].to_vec();
+        let mut h = wide.h;
+        h.pop();
+        let mut j = wide.j;
+        j.pop();
+        let below = plan(KernelKind::Gibbs, &graph(h, j, edges)).unwrap();
+        assert_eq!(below.path, CoefficientPath::Int8);
     }
 
     #[test]
@@ -372,22 +384,6 @@ mod tests {
             plan(KernelKind::Sa, &g).unwrap().path,
             CoefficientPath::WeightedInt8
         );
-    }
-
-    #[test]
-    fn sa_plans_wide_only_for_wide_coefficients() {
-        // gcd 1 milli, so J = 1.0 is 1,000 steps: above the i8 limit.
-        let g = graph(vec![0.0; 3], vec![1.0, 0.001], vec![(0, 1), (1, 2)]);
-        assert_eq!(
-            plan(KernelKind::Sa, &g).unwrap().path,
-            CoefficientPath::Wide
-        );
-    }
-
-    #[test]
-    fn sa_mining_refuses_off_grid() {
-        let g = graph(vec![0.0001, 0.0], vec![1.0], vec![(0, 1)]);
-        assert!(plan(KernelKind::Sa, &g).is_err());
     }
 
     fn graph(h: Vec<f64>, j: Vec<f64>, edges: Vec<(usize, usize)>) -> IsingGraph {
@@ -427,44 +423,69 @@ mod tests {
     }
 
     #[test]
-    fn binary_model_plan_unchanged() {
-        let g = graph(vec![-1.0, 0.0, 1.0], vec![1.0, -1.0], vec![(0, 1), (1, 2)]);
-        assert_eq!(
-            plan(KernelKind::Msa, &g).unwrap(),
-            CoefficientPlan {
-                path: CoefficientPath::Int8,
-                scale_milli: 1000,
+    fn unit_scale_plans_stay_on_int8_at_scale_1000() {
+        type UnitRow = (&'static str, KernelKind, [f64; 3], [f64; 2], bool);
+        let edges = [(0usize, 1usize), (1, 2)];
+        let expected = CoefficientPlan {
+            path: CoefficientPath::Int8,
+            scale_milli: 1000,
+        };
+        let rows: &[UnitRow] = &[
+            (
+                "[-1, 0, 1]",
+                KernelKind::Msa,
+                [-1.0, 0.0, 1.0],
+                [1.0, -1.0],
+                false,
+            ),
+            (
+                "[1, -1, 0]",
+                KernelKind::Sa,
+                [1.0, -1.0, 0.0],
+                [1.0, -1.0],
+                true,
+            ),
+            (
+                "[1, -1, 0]",
+                KernelKind::Gibbs,
+                [1.0, -1.0, 0.0],
+                [1.0, -1.0],
+                true,
+            ),
+            (
+                "[1, -1, 0]",
+                KernelKind::Msa,
+                [1.0, -1.0, 0.0],
+                [1.0, -1.0],
+                true,
+            ),
+            (
+                "[0, 0, 0]",
+                KernelKind::Sa,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0],
+                false,
+            ),
+            (
+                "[1, 0, -1]",
+                KernelKind::Msa,
+                [1.0, 0.0, -1.0],
+                [1.0, -1.0],
+                false,
+            ),
+        ];
+        for (label, kind, h, j, check_beta) in rows {
+            let g = graph(h.to_vec(), j.to_vec(), edges.to_vec());
+            let p = plan(*kind, &g).unwrap_or_else(|err| panic!("{kind:?} {label}: {err}"));
+            assert_eq!(p, expected, "{kind:?} {label}");
+            if *check_beta {
+                assert_eq!(
+                    p.beta_factor().to_bits(),
+                    1.0_f64.to_bits(),
+                    "{kind:?} {label} beta factor"
+                );
             }
-        );
-    }
-
-    #[test]
-    fn mining_model_is_int8_at_unit_scale() {
-        let g = graph(vec![1.0, -1.0, 0.0], vec![1.0, -1.0], vec![(0, 1), (1, 2)]);
-        for kind in [KernelKind::Sa, KernelKind::Gibbs, KernelKind::Msa] {
-            let p = plan(kind, &g).expect("mining model plans");
-            assert_eq!(
-                p,
-                CoefficientPlan {
-                    path: CoefficientPath::Int8,
-                    scale_milli: 1000
-                }
-            );
-            assert_eq!(p.beta_factor().to_bits(), 1.0_f64.to_bits(), "{kind:?}");
         }
-    }
-
-    #[test]
-    fn all_zero_model_is_int8_at_unit_scale() {
-        let g = graph(vec![0.0; 3], vec![0.0, 0.0], vec![(0, 1), (1, 2)]);
-        let p = plan(KernelKind::Sa, &g).unwrap();
-        assert_eq!(
-            p,
-            CoefficientPlan {
-                path: CoefficientPath::Int8,
-                scale_milli: 1000
-            }
-        );
     }
 
     #[test]
@@ -568,13 +589,6 @@ mod tests {
     }
 
     #[test]
-    fn msa_unit_models_stay_on_the_unit_kernel() {
-        let g = IsingGraph::new(vec![1.0, 0.0, -1.0], vec![1.0, -1.0], vec![(0, 1), (1, 2)]);
-        let p = plan(KernelKind::Msa, &g).unwrap();
-        assert_eq!((p.path, p.scale_milli), (CoefficientPath::Int8, 1000));
-    }
-
-    #[test]
     fn msa_weighted_models_take_the_weighted_path_at_their_scale() {
         // The conformance driver's session fixture.
         let g = IsingGraph::new(
@@ -629,11 +643,6 @@ mod tests {
     }
 
     #[test]
-    fn to_milli_refuses_tiny_off_grid_values() {
-        assert_eq!(to_milli(1e-10), None);
-    }
-
-    #[test]
     fn nonzero_values_rounding_to_zero_are_refused_by_all_paths() {
         use crate::topology::{fill_coefficients, SelfFeedingTopology};
 
@@ -678,8 +687,10 @@ mod tests {
     }
 
     #[test]
-    fn to_milli_refuses_off_grid_values_near_one() {
-        assert_eq!(to_milli(1.000_000_000_5), None);
+    fn to_milli_refuses_direct_off_grid_values() {
+        for value in [1e-10, 1.000_000_000_5] {
+            assert_eq!(to_milli(value), None, "{value}");
+        }
     }
 
     #[test]
