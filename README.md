@@ -164,7 +164,7 @@ driver but no NVRTC.
 
 ### Beta ladder
 
-This crate builds on release 0.0.18-rc2 of the solver contract and speaks protocol version 3.
+This crate builds on release 0.0.18 of the solver contract and speaks protocol version 3.
 It refuses a coordinator that answers with version 2, so update the coordinator first.
 
 A version 3 coordinator can send a beta range and a schedule kind. The solver takes each value from the first source that has it:
