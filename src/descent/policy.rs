@@ -33,7 +33,7 @@ pub fn job_ising(graph: &IsingGraph) -> Result<Ising, String> {
             _ => Err("a node index does not fit u32".to_owned()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ising::new(&h, &edges, &j).map_err(|e| e.to_string())
+    Ising::from_owned(h, edges, j).map_err(|e| e.to_string())
 }
 
 /// Where the tiles of a job came from.
@@ -232,16 +232,17 @@ pub struct Descended {
 }
 
 /// Greedy descent of each read on up to `threads` scoped threads. Each read
-/// descends alone, so the result does not depend on the thread count.
-fn greedy_all(
+/// descends alone, so the result does not depend on the thread count. Each
+/// borrowed read is copied once into the mutable working state.
+fn greedy_all<S: AsRef<[i8]> + Sync>(
     greedy: &Greedy,
-    raw: &[Vec<i8>],
+    raw: &[S],
     threads: usize,
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<Vec<Vec<i8>>, DescentError> {
-    let one = |s: &Vec<i8>| {
-        let mut s = s.clone();
-        greedy.descend(&mut s, cancel).map(|_| s)
+    let one = |s: &S| {
+        let mut owned = s.as_ref().to_vec();
+        greedy.descend(&mut owned, cancel).map(|_| owned)
     };
     let threads = threads.clamp(1, raw.len().max(1));
     if threads == 1 {
@@ -277,15 +278,27 @@ pub fn descend(
     threads: usize,
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<Descended, DescentError> {
+    descend_reads(plan, raw, seed, threads, cancel)
+}
+
+/// [`descend`] over borrowed spin slices. Each read is copied once, inside
+/// the greedy worker.
+pub(super) fn descend_reads<S: AsRef<[i8]> + Sync>(
+    plan: &Plan,
+    raw: &[S],
+    seed: u64,
+    threads: usize,
+    cancel: Option<(&CancelToken, Option<u64>)>,
+) -> Result<Descended, DescentError> {
     let ising = plan.ising();
     for s in raw {
-        plan.greedy.check(s)?;
+        plan.greedy.check(s.as_ref())?;
     }
-    let raw_energies: Vec<i64> = raw.iter().map(|s| ising.energy(s)).collect();
-    let (from, &raw_best) = raw_energies
+    let (raw_best, from) = raw
         .iter()
         .enumerate()
-        .min_by_key(|&(i, &e)| (e, i))
+        .map(|(index, spins)| (ising.energy(spins.as_ref()), index))
+        .min()
         .ok_or(DescentError::Empty)?;
     let mut reads = greedy_all(&plan.greedy, raw, threads, cancel)?;
     let greedy_energies: Vec<i64> = reads.iter().map(|s| ising.energy(s)).collect();
@@ -294,7 +307,7 @@ pub fn descend(
     let mut loop_best = None;
     let mut loop_rounds = 0;
     if !plan.tiles.tiled().is_empty() {
-        let mut one = vec![raw[from].clone()];
+        let mut one = [raw[from].as_ref().to_vec()];
         loop_rounds = nat_loop(
             &plan.greedy,
             &plan.tiles,
@@ -304,7 +317,7 @@ pub fn descend(
             ROUNDS,
             cancel,
         )?;
-        let state = one.remove(0);
+        let [state] = one;
         let energy = ising.energy(&state);
         if energy < greedy_energies[from] {
             reads[from].clone_from(&state);

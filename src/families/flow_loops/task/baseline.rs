@@ -192,10 +192,14 @@ fn certified(
 pub fn orient(task: &LinkTask, cancelled: &mut dyn FnMut() -> bool) -> Result<Outcome, FlowError> {
     let lattice = task.lattice();
     let links = lattice.link_count();
-    let baseline: Vec<i8> = task
-        .costs()
-        .map_or_else(|| vec![1; links as usize], |c| c.targets.clone());
-    let start = charges(lattice, &baseline).ok_or(FlowError::Certificate("the baseline"))?;
+    let fallback;
+    let baseline: &[i8] = if let Some(costs) = task.costs() {
+        costs.targets.as_slice()
+    } else {
+        fallback = vec![1; links as usize];
+        &fallback
+    };
+    let start = charges(lattice, baseline).ok_or(FlowError::Certificate("the baseline"))?;
     let free = match label_check(task)? {
         Ok(free) => free,
         Err(why) => return Ok(Outcome::Infeasible(why)),
@@ -206,7 +210,7 @@ pub fn orient(task: &LinkTask, cancelled: &mut dyn FnMut() -> bool) -> Result<Ou
     let hub = lattice.vertex_count();
     let nodes = hub as usize + usize::from(free);
     let mut network = ResidualNetwork::new(nodes)?;
-    let arcs = reversal_arcs(task, &mut network, &baseline)?;
+    let arcs = reversal_arcs(task, &mut network, baseline)?;
     add_supplies(task, &mut network, &start, hub, free)?;
     let certificate = match network.solve(cancelled)? {
         Solved::Optimal(certificate) => certificate,
@@ -215,7 +219,7 @@ pub fn orient(task: &LinkTask, cancelled: &mut dyn FnMut() -> bool) -> Result<Ou
     certified(
         task,
         &network,
-        &baseline,
+        baseline,
         &arcs,
         certificate.cost,
         certificate.augmentations,

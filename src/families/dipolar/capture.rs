@@ -159,7 +159,8 @@ pub(super) fn validate_capture(
             continue;
         }
         let mut current = begin[r].clone();
-        let mut best = (p.energy(&current)?, current.clone());
+        let start_energy = p.energy(&current)?;
+        let mut best = (start_energy, current.clone());
         let mut trace = Vec::with_capacity(steps);
         let mut error = None;
         for t in 0..steps {
@@ -231,10 +232,9 @@ pub(super) fn validate_capture(
             start: begin[r].clone(),
             physical_energy: p.physical_energy(&spins),
             feasible: p.violations(&spins).is_ok_and(Violations::feasible),
-            resolved: energy.as_ref().is_ok_and(|&e| {
-                (p.energy(&begin[r]).expect("admitted start") - e).unsigned_abs()
-                    > p.rounding_bound_milli()
-            }),
+            resolved: energy
+                .as_ref()
+                .is_ok_and(|&e| (start_energy - e).unsigned_abs() > p.rounding_bound_milli()),
             spins,
             energy,
             device_energy: capture.scores[r],

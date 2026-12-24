@@ -485,20 +485,15 @@ fn pack_layout(
         .map(id)
         .collect::<Result<_, _>>()?;
     let header = [
-        shape.nodes,
-        shape.tiles,
-        shape.links,
-        shape.weak_width,
-        shape.all_width,
-        shape.colors,
-    ]
-    .map(|value| int_index(value, "header"))
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+        int_index(shape.nodes, "header")?,
+        int_index(shape.tiles, "header")?,
+        int_index(shape.links, "header")?,
+        int_index(shape.weak_width, "header")?,
+        int_index(shape.all_width, "header")?,
+        int_index(shape.colors, "header")?,
+    ];
     Ok(DeviceLayout {
-        header: [
-            header[0], header[1], header[2], header[3], header[4], header[5],
-        ],
+        header,
         tiles,
         gauges,
         pairs,

@@ -87,13 +87,11 @@ fn fields(params: &Params<'_>) -> Result<(u16, i32, i32), DipolarError> {
     Ok((side, field_x, field_y))
 }
 
-fn charge_labels(
-    region: &[u8],
-    side: u16,
-    missing: &DipolarError,
-) -> Result<Vec<Option<i8>>, DipolarError> {
+const MALFORMED_SECTION: DipolarError = DipolarError::Metadata("a section is missing or malformed");
+
+fn charge_labels(region: &[u8], side: u16) -> Result<Vec<Option<i8>>, DipolarError> {
     let mut charges =
-        Reader(crate::metadata::section(region, KIND_CHARGES).ok_or_else(|| missing.clone())?);
+        Reader(crate::metadata::section(region, KIND_CHARGES).ok_or(MALFORMED_SECTION)?);
     if charges.u16() != Some(side) {
         return Err(DipolarError::Metadata("the charge side is not the side"));
     }
@@ -107,33 +105,30 @@ fn charge_labels(
         .collect())
 }
 
-fn incidence_positions(region: &[u8], missing: &DipolarError) -> Result<Vec<u32>, DipolarError> {
+fn incidence_positions(region: &[u8]) -> Result<Vec<u32>, DipolarError> {
     let mut incidence =
-        Reader(crate::metadata::section(region, KIND_INCIDENCE).ok_or_else(|| missing.clone())?);
-    incidence.take(4).ok_or_else(|| missing.clone())?;
+        Reader(crate::metadata::section(region, KIND_INCIDENCE).ok_or(MALFORMED_SECTION)?);
+    incidence.take(4).ok_or(MALFORMED_SECTION)?;
     let (chunks, tail) = incidence.0.as_chunks::<4>();
     if !tail.is_empty() {
-        return Err(missing.clone());
+        return Err(MALFORMED_SECTION);
     }
     Ok(chunks.iter().map(|c| u32::from_le_bytes(*c)).collect())
 }
 
-fn defect_record(
-    region: &[u8],
-    missing: &DipolarError,
-) -> Result<(Stored, Vec<u32>, Vec<u32>), DipolarError> {
+fn defect_record(region: &[u8]) -> Result<(Stored, Vec<u32>, Vec<u32>), DipolarError> {
     let mut defects =
-        Reader(crate::metadata::section(region, KIND_DEFECTS).ok_or_else(|| missing.clone())?);
-    let weight = defects.u64().ok_or_else(|| missing.clone())?;
-    let dropped = defects.u64().ok_or_else(|| missing.clone())?;
+        Reader(crate::metadata::section(region, KIND_DEFECTS).ok_or(MALFORMED_SECTION)?);
+    let weight = defects.u64().ok_or(MALFORMED_SECTION)?;
+    let dropped = defects.u64().ok_or(MALFORMED_SECTION)?;
     let commitment: [u8; 32] = defects
         .take(32)
         .and_then(|c| c.try_into().ok())
-        .ok_or_else(|| missing.clone())?;
-    let obstacles = defects.ids().ok_or_else(|| missing.clone())?;
-    let pins = defects.ids().ok_or_else(|| missing.clone())?;
+        .ok_or(MALFORMED_SECTION)?;
+    let obstacles = defects.ids().ok_or(MALFORMED_SECTION)?;
+    let pins = defects.ids().ok_or(MALFORMED_SECTION)?;
     if !defects.0.is_empty() {
-        return Err(missing.clone());
+        return Err(MALFORMED_SECTION);
     }
     Ok((
         Stored {
@@ -154,10 +149,9 @@ impl Request {
     ) -> Result<(Self, Stored), DipolarError> {
         let (side, field_x, field_y) = fields(params)?;
         let region = instance.metadata();
-        let missing = DipolarError::Metadata("a section is missing or malformed");
-        let labels = charge_labels(region, side, &missing)?;
-        let positions = incidence_positions(region, &missing)?;
-        let (stored, obstacles, pins) = defect_record(region, &missing)?;
+        let labels = charge_labels(region, side)?;
+        let positions = incidence_positions(region)?;
+        let (stored, obstacles, pins) = defect_record(region)?;
         Ok((
             Self {
                 side,

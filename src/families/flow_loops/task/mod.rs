@@ -304,7 +304,41 @@ pub struct LinkTask {
     costs: Option<LinkCosts>,
 }
 
-type ParsedTask = (SquareLattice, Vec<Option<i8>>, Vec<u32>, Option<LinkCosts>);
+type ParsedTask = (
+    SquareLattice,
+    Vec<Option<i8>>,
+    Vec<u32>,
+    Option<LinkCosts>,
+    Option<u64>,
+);
+
+/// A task from one metadata pass. Flow-static also carries the weight read
+/// from the same flow section.
+pub(super) enum DecodedTask {
+    /// `quip/flow-static` revision 1, with the section weight `U`.
+    Flow {
+        /// The admitted task.
+        task: LinkTask,
+        /// The weight from the flow section.
+        weight: u64,
+    },
+    /// `quip/polariton-static` revision 1. The adapted-P weight is applied by
+    /// the caller.
+    Adapted {
+        /// The admitted task.
+        task: LinkTask,
+    },
+}
+
+fn flow_weight(payload: &[u8]) -> Result<u64, TaskError> {
+    let bytes = payload.get(..8).ok_or(TaskError::Section {
+        kind: KIND_FLOW,
+        why: "truncated",
+    })?;
+    let mut weight = [0_u8; 8];
+    weight.copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(weight))
+}
 
 fn read_task_sections(
     mode: Mode,
@@ -326,11 +360,47 @@ fn read_task_sections(
     };
     let labels = parse_charges(payload(KIND_CHARGES)?, side)?;
     let incidence = parse_incidence(payload(KIND_INCIDENCE)?, links, instance.node_ids().len())?;
-    let costs = match mode {
-        Mode::FlowStatic => Some(parse_link_costs(payload(KIND_FLOW)?, links)?),
-        Mode::AdaptedP => None,
+    let (costs, weight) = match mode {
+        Mode::FlowStatic => {
+            let payload = payload(KIND_FLOW)?;
+            (
+                Some(parse_link_costs(payload, links)?),
+                Some(flow_weight(payload)?),
+            )
+        }
+        Mode::AdaptedP => (None, None),
     };
-    Ok((lattice, labels, incidence.positions, costs))
+    Ok((lattice, labels, incidence.positions, costs, weight))
+}
+
+/// Decode `instance` once, carrying the flow weight out of the flow section.
+///
+/// # Errors
+///
+/// As [`LinkTask::from_instance`].
+pub(super) fn decode_instance(
+    contract: &Contract,
+    params: &[u8],
+    instance: &Instance,
+) -> Result<DecodedTask, TaskError> {
+    let mode = Mode::of(contract).ok_or(TaskError::Unsupported {
+        family_id: contract.family_id,
+        revision: contract.revision,
+    })?;
+    let parsed = Params::parse(contract.schema, params).map_err(|_| TaskError::Params)?;
+    let construction = contract.construction.ok_or(TaskError::Metadata)?;
+    if !(construction.check_metadata)(&parsed, instance) {
+        return Err(TaskError::Metadata);
+    }
+    let (lattice, labels, positions, costs, weight) = read_task_sections(mode, &parsed, instance)?;
+    let task = LinkTask::new(lattice, positions, labels, costs)?;
+    match mode {
+        Mode::FlowStatic => Ok(DecodedTask::Flow {
+            task,
+            weight: weight.ok_or(TaskError::Metadata)?,
+        }),
+        Mode::AdaptedP => Ok(DecodedTask::Adapted { task }),
+    }
 }
 
 impl LinkTask {
@@ -394,17 +464,10 @@ impl LinkTask {
         params: &[u8],
         instance: &Instance,
     ) -> Result<(Mode, Self), TaskError> {
-        let mode = Mode::of(contract).ok_or(TaskError::Unsupported {
-            family_id: contract.family_id,
-            revision: contract.revision,
-        })?;
-        let parsed = Params::parse(contract.schema, params).map_err(|_| TaskError::Params)?;
-        let construction = contract.construction.ok_or(TaskError::Metadata)?;
-        if !(construction.check_metadata)(&parsed, instance) {
-            return Err(TaskError::Metadata);
-        }
-        let (lattice, labels, positions, costs) = read_task_sections(mode, &parsed, instance)?;
-        Ok((mode, Self::new(lattice, positions, labels, costs)?))
+        Ok(match decode_instance(contract, params, instance)? {
+            DecodedTask::Flow { task, .. } => (Mode::FlowStatic, task),
+            DecodedTask::Adapted { task } => (Mode::AdaptedP, task),
+        })
     }
 
     /// The task of a family job the session validated.
@@ -526,3 +589,70 @@ impl fmt::Display for FlowError {
 }
 
 impl std::error::Error for FlowError {}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_incidence;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, FileFailurePersistence};
+
+    fn quiet() -> Config {
+        Config::with_failure_persistence(FileFailurePersistence::Off)
+    }
+
+    fn encode_incidence(c0: u16, r0: u16, positions: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(c0.to_le_bytes());
+        bytes.extend(r0.to_le_bytes());
+        for position in positions {
+            bytes.extend(position.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn permute(n: usize, swaps: &[usize]) -> Vec<u32> {
+        let mut positions: Vec<u32> = (0..n).map(|i| u32::try_from(i).unwrap()).collect();
+        for (index, swap) in swaps.iter().enumerate() {
+            if n == 0 {
+                break;
+            }
+            positions.swap(index % n, swap % n);
+        }
+        positions
+    }
+
+    proptest! {
+        #![proptest_config(quiet())]
+        #[test]
+        fn incidence_permutations_round_trip_and_reject_mutations(
+            n in 0usize..6,
+            swaps in prop::collection::vec(0usize..6, 0..6),
+            c0 in any::<u16>(),
+            r0 in any::<u16>(),
+        ) {
+            let positions = permute(n, &swaps);
+            let bytes = encode_incidence(c0, r0, &positions);
+            let parsed = parse_incidence(&bytes, n, n).unwrap();
+            prop_assert_eq!(&parsed.positions, &positions);
+            prop_assert_eq!((parsed.c0, parsed.r0), (c0, r0));
+            prop_assert!(parse_incidence(&[], n, n).is_err());
+            prop_assert!(parse_incidence(&bytes, n, n.saturating_add(1)).is_err());
+            let mut partial = bytes.clone();
+            partial.push(0);
+            prop_assert!(parse_incidence(&partial, n, n).is_err());
+            if n >= 1 {
+                let mut out_of_range = positions.clone();
+                out_of_range[0] = u32::try_from(n).unwrap();
+                prop_assert!(parse_incidence(&encode_incidence(c0, r0, &out_of_range), n, n).is_err());
+                let mut short = bytes;
+                short.truncate(short.len() - 4);
+                prop_assert!(parse_incidence(&short, n, n).is_err());
+            }
+            if n >= 2 {
+                let mut repeated = positions;
+                repeated[1] = repeated[0];
+                prop_assert!(parse_incidence(&encode_incidence(c0, r0, &repeated), n, n).is_err());
+            }
+        }
+    }
+}

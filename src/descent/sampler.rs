@@ -26,7 +26,7 @@ use quip_solver_core::{
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 use super::greedy::DescentError;
-use super::policy::{descend, Plan, PlanError, POLICY_ID};
+use super::policy::{descend_reads, Plan, PlanError, POLICY_ID};
 use super::tiles::instance_tiles;
 
 /// The stable id of this binary (FAM-60).
@@ -91,18 +91,22 @@ struct Cancelled;
 
 /// A job id for the log: lowercase hex.
 fn job_label(job_id: &[u8]) -> String {
-    use std::fmt::Write;
-    job_id.iter().fold(String::new(), |mut out, b| {
-        write!(out, "{b:02x}").expect("a String accepts writes");
-        out
-    })
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(job_id.len() * 2);
+    for &byte in job_id {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 /// Descend the raw kernel reads of one job and rescore every state. Any
 /// failure other than a cancel logs a warning and returns `raw` unchanged.
 fn finish(
     job_id: &[u8],
-    pending: &Pending,
+    graph: &IsingGraph,
+    seed: u64,
+    tiles: Option<Vec<[u32; 4]>>,
     raw: Vec<SamplerResult>,
     kernel_s: f64,
     cancel: Option<(&CancelToken, Option<u64>)>,
@@ -117,8 +121,7 @@ fn finish(
             "descent skipped; raw kernel reads returned"
         );
     };
-    let graph = &pending.graph;
-    let plan = match Plan::new(graph, pending.tiles.clone(), cancel) {
+    let plan = match Plan::new(graph, tiles, cancel) {
         Ok(plan) => plan,
         Err(PlanError::Cancelled) => return Err(Cancelled),
         Err(e) => {
@@ -129,9 +132,9 @@ fn finish(
     if let Some(stop) = plan.recovery() {
         tracing::info!(policy = POLICY_ID, job, why = %stop, "no tile recovery; greedy only");
     }
-    let spins: Vec<Vec<i8>> = raw.iter().map(|r| r.spins.clone()).collect();
+    let spins: Vec<&[i8]> = raw.iter().map(|read| read.spins.as_slice()).collect();
     let threads = crate::streaming::score_threads();
-    let out = match descend(&plan, &spins, pending.seed, threads, cancel) {
+    let out = match descend_reads(&plan, &spins, seed, threads, cancel) {
         Ok(out) => out,
         Err(DescentError::Cancelled) => return Err(Cancelled),
         Err(e) => {
@@ -190,16 +193,12 @@ impl<S: Sampler> MsaDescentSampler<S> {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         let started = Instant::now();
         let raw = self.inner.sample(graph, params)?;
-        let pending = Pending {
-            graph: graph.clone(),
-            seed: params.seed,
-            tiles,
-            watermark: None,
-        };
         // Without a watermark the descent cannot be cancelled.
         finish(
             b"solve",
-            &pending,
+            graph,
+            params.seed,
+            tiles,
             raw,
             started.elapsed().as_secs_f64(),
             None,
@@ -294,7 +293,15 @@ fn post_process(
                 )]
                 let kernel_s = result.device_access_time_us as f64 / 1e6;
                 let guard = Some((cancel, job.watermark));
-                match finish(&result.job_id, &job, raw, kernel_s, guard) {
+                match finish(
+                    &result.job_id,
+                    &job.graph,
+                    job.seed,
+                    job.tiles,
+                    raw,
+                    kernel_s,
+                    guard,
+                ) {
                     // A cancel that lands during the descent abandons the job.
                     Ok(_) if cancel.is_cancelled(job.watermark) => StreamOutcome::Cancelled,
                     Ok(reads) => StreamOutcome::Completed(Ok(reads)),

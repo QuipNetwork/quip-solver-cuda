@@ -1,6 +1,9 @@
 //! Canonical `quip/charged-ice@1` instances of the `ice-charge` recipe,
 //! regenerated from their nonces, and deterministic start reads.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use quip_solver_conformance::families::export_instances;
 use quip_solver_core::ising_generators::family::BaseTopology;
 use quip_solver_core::ising_generators::ice::{zephyr_lattice, CHARGED_ICE_V1, ICE_CHARGE_RECIPE};
@@ -29,7 +32,14 @@ pub fn hex(bytes: &[u8]) -> String {
 /// The canonical `ice-charge` instance of `nonce` on the full Zephyr
 /// z(12, 4) lattice.
 pub fn instance(nonce: [u8; 32]) -> Instance {
-    instance_with(ICE_CHARGE_RECIPE.params, nonce)
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Instance>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(nonce)
+        .or_insert_with(|| instance_with(ICE_CHARGE_RECIPE.params, nonce))
+        .clone()
 }
 
 /// The canonical charged-ice instance of `nonce` with parameters `params`

@@ -282,12 +282,12 @@ fn strong_neighbour(adj: &Adj, a: usize, b: usize) -> bool {
 }
 
 fn common_strong_pair(common: &[usize], adj: &Adj) -> bool {
-    for a in 0..common.len() {
-        for b in a + 1..common.len() {
-            if strong_neighbour(adj, common[a], common[b]) {
-                return true;
-            }
+    let mut rest = common;
+    while let Some((&left, tail)) = rest.split_first() {
+        if tail.iter().any(|&right| strong_neighbour(adj, left, right)) {
+            return true;
         }
+        rest = tail;
     }
     false
 }
@@ -305,9 +305,10 @@ fn classify_tiles(n: usize, adj: &Adj) -> Classified {
     let mut partner = vec![u32::MAX; n];
     let mut mark = vec![u32::MAX; n];
     let mut tiled = vec![false; n];
+    let mut common = Vec::new();
     for u in 0..n {
         mark_strong_neighbours(u, adj, &mut mark);
-        classify_strong_edges(u, adj, &mark, &mut tiled, &mut partner);
+        classify_strong_edges(u, adj, &mark, &mut tiled, &mut partner, &mut common);
     }
     let free = (0..n)
         .filter(|&u| !tiled[u] && partner[u] == u32::MAX)
@@ -350,17 +351,20 @@ fn classify_strong_edges(
     mark: &[u32],
     tiled: &mut [bool],
     partner: &mut [u32],
+    common: &mut Vec<usize>,
 ) {
     for k in adj.off[u] as usize..adj.off[u + 1] as usize {
         let v = adj.nb[k] as usize;
         if !is_strong(adj.wt[k]) || v < u {
             continue;
         }
-        let common: Vec<usize> = (adj.off[v] as usize..adj.off[v + 1] as usize)
-            .filter(|&k2| is_strong(adj.wt[k2]) && mark[adj.nb[k2] as usize] == u as u32)
-            .map(|k2| adj.nb[k2] as usize)
-            .collect();
-        if common_strong_pair(&common, adj) {
+        common.clear();
+        common.extend(
+            (adj.off[v] as usize..adj.off[v + 1] as usize)
+                .filter(|&k2| is_strong(adj.wt[k2]) && mark[adj.nb[k2] as usize] == u as u32)
+                .map(|k2| adj.nb[k2] as usize),
+        );
+        if common_strong_pair(common, adj) {
             tiled[u] = true;
             tiled[v] = true;
         } else {
@@ -412,34 +416,35 @@ fn push_ice_tiles(
     partner: &[u32],
     ice_tiles: &mut Vec<([usize; 4], [f64; 4])>,
 ) {
-    for a in 0..sn.len() {
-        for b in a + 1..sn.len() {
-            if strong_coupling(adj, sn[a], sn[b]) == 0 {
-                continue;
-            }
-            for c in b + 1..sn.len() {
-                if strong_coupling(adj, sn[a], sn[c]) != 0
-                    && strong_coupling(adj, sn[b], sn[c]) != 0
-                {
-                    let gauge = |k: usize| {
-                        if strong_coupling(adj, u, k) > 0 {
-                            1.0
-                        } else {
-                            -1.0
-                        }
-                    };
-                    ice_tiles.push((
-                        [
-                            representative(partner, u),
-                            representative(partner, sn[a]),
-                            representative(partner, sn[b]),
-                            representative(partner, sn[c]),
-                        ],
-                        [1.0, gauge(sn[a]), gauge(sn[b]), gauge(sn[c])],
-                    ));
+    let mut after_a = sn;
+    while let Some((&a, tail_a)) = after_a.split_first() {
+        let mut after_b = tail_a;
+        while let Some((&b, tail_b)) = after_b.split_first() {
+            if strong_coupling(adj, a, b) != 0 {
+                for &c in tail_b {
+                    if strong_coupling(adj, a, c) != 0 && strong_coupling(adj, b, c) != 0 {
+                        let gauge = |k: usize| {
+                            if strong_coupling(adj, u, k) > 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        };
+                        ice_tiles.push((
+                            [
+                                representative(partner, u),
+                                representative(partner, a),
+                                representative(partner, b),
+                                representative(partner, c),
+                            ],
+                            [1.0, gauge(a), gauge(b), gauge(c)],
+                        ));
+                    }
                 }
             }
+            after_b = tail_b;
         }
+        after_a = tail_a;
     }
 }
 
@@ -630,7 +635,8 @@ fn seed_of(nonce: &[u8; 32], salt: u64) -> u64 {
 /// returning reads with exact energies.
 ///
 /// # Errors
-/// A fatal device error from `solve`.
+/// A fatal device error from `solve`, and [`SampleError::Capacity`] when the
+/// lease names no family.
 #[expect(
     clippy::too_many_lines,
     reason = "generation, holder hand-off and the two GPU stages share one lease's state and stop check"

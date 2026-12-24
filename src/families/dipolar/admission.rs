@@ -211,9 +211,11 @@ impl Problem {
     /// # Errors
     ///
     /// [`DipolarError::UntestedSide`] for a side above [`MAX_TESTED_SIDE`],
-    /// [`DipolarError::Request`] for a malformed or infeasible request, and
+    /// [`DipolarError::Request`] for a malformed or infeasible request,
     /// [`DipolarError::Uncalibrated`] when `evidence` asks for a physical
-    /// claim, because the table has the oracle calibration.
+    /// claim, because the table has the oracle calibration, and
+    /// [`DipolarError::Overflow`] when the oracle table, the penalty weight,
+    /// or a coefficient does not fit.
     // Preserve the CPU-13 admission order for source comparison.
     pub fn new(request: Request, evidence: Evidence) -> Result<Self, DipolarError> {
         if !(2..=MAX_TESTED_SIDE).contains(&request.side) {
@@ -395,6 +397,13 @@ impl Problem {
         self.kept.len() as u64
     }
 
+    fn check_spins(&self, spins: &[i8]) -> Result<(), DipolarError> {
+        if spins.len() != self.nodes() || spins.iter().any(|&s| s != 1 && s != -1) {
+            return Err(DipolarError::Spins);
+        }
+        Ok(())
+    }
+
     /// The link spins of a node state.
     ///
     /// # Errors
@@ -402,9 +411,7 @@ impl Problem {
     /// [`DipolarError::Spins`] for a state of the wrong length or a value
     /// that is not `+1` or `-1`.
     pub fn link_spins(&self, spins: &[i8]) -> Result<Vec<i8>, DipolarError> {
-        if spins.len() != self.nodes() || spins.iter().any(|&s| s != 1 && s != -1) {
-            return Err(DipolarError::Spins);
-        }
+        self.check_spins(spins)?;
         Ok(self
             .request
             .positions
@@ -462,7 +469,7 @@ impl Problem {
     ///
     /// [`DipolarError::Spins`] or [`DipolarError::Overflow`].
     pub fn energy(&self, spins: &[i8]) -> Result<i64, DipolarError> {
-        self.link_spins(spins)?;
+        self.check_spins(spins)?;
         let mut total = 0i64;
         for (&h, &s) in self.h.iter().zip(spins) {
             total = total
@@ -849,7 +856,6 @@ impl State {
     /// [`DipolarError::Overflow`], or [`DipolarError::Move`] for an unknown
     /// link.
     pub fn delta(&self, problem: &Problem, links: &[u32]) -> Result<i64, DipolarError> {
-        let overflow = DipolarError::Overflow;
         let mut flipped = vec![false; self.spins.len()];
         for &e in links {
             let node = *problem
@@ -866,16 +872,16 @@ impl State {
                 .checked_sub(
                     self.field[i]
                         .checked_mul(2 * s)
-                        .ok_or_else(|| overflow.clone())?,
+                        .ok_or(DipolarError::Overflow)?,
                 )
-                .ok_or_else(|| overflow.clone())?;
+                .ok_or(DipolarError::Overflow)?;
             // A coupling with both ends flipped does not change.
             for &(k, j) in &problem.neighbours[i] {
                 if k > i && flipped[k] {
                     let pair = j * s * i64::from(self.spins[k]);
                     delta = delta
-                        .checked_add(pair.checked_mul(4).ok_or_else(|| overflow.clone())?)
-                        .ok_or_else(|| overflow.clone())?;
+                        .checked_add(pair.checked_mul(4).ok_or(DipolarError::Overflow)?)
+                        .ok_or(DipolarError::Overflow)?;
                 }
             }
         }

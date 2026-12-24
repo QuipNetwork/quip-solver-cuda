@@ -71,7 +71,11 @@ fn failure(e: &LoopError) -> SampleError {
         LoopError::Cuda(_) | LoopError::Driver(_) | LoopError::Rescore { .. } => {
             SampleError::DeviceFault(e.to_string())
         }
-        _ => SampleError::Declined(e.to_string()),
+        LoopError::Task(_)
+        | LoopError::Empty
+        | LoopError::Start { .. }
+        | LoopError::Parameter(_)
+        | LoopError::Memory { .. } => SampleError::Declined(e.to_string()),
     }
 }
 

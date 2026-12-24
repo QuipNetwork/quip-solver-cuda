@@ -119,6 +119,51 @@ impl fmt::Display for DescentError {
 
 impl std::error::Error for DescentError {}
 
+type Adjacency = (Vec<usize>, Vec<(u32, i64)>);
+
+fn adjacency(h: &[i64], edges: &[(u32, u32)], j: &[i64]) -> Result<Adjacency, ModelError> {
+    if edges.len() != j.len() {
+        return Err(ModelError::Lengths);
+    }
+    let n = h.len();
+    let mut seen = HashSet::with_capacity(edges.len());
+    let mut degree = vec![0_usize; n];
+    for (at, &(u, v)) in edges.iter().enumerate() {
+        if u as usize >= n || v as usize >= n {
+            return Err(ModelError::Node { index: at });
+        }
+        if u == v {
+            return Err(ModelError::SelfLoop { index: at });
+        }
+        if !seen.insert((u.min(v), u.max(v))) {
+            return Err(ModelError::DuplicateEdge { index: at });
+        }
+        degree[u as usize] += 1;
+        degree[v as usize] += 1;
+    }
+    let weight: i128 = h.iter().chain(j).map(|&x| i128::from(x).abs()).sum();
+    if weight > i128::from(i64::MAX / 8) {
+        return Err(ModelError::Overflow);
+    }
+    let mut adj_ptr = Vec::with_capacity(n + 1);
+    adj_ptr.push(0);
+    for d in &degree {
+        adj_ptr.push(adj_ptr[adj_ptr.len() - 1] + d);
+    }
+    // Each row lists its neighbours in ascending order, like a CSR matrix.
+    let mut rows: Vec<Vec<(u32, i64)>> = degree.iter().map(|&d| Vec::with_capacity(d)).collect();
+    for (&(u, v), &jv) in edges.iter().zip(j) {
+        rows[u as usize].push((v, jv));
+        rows[v as usize].push((u, jv));
+    }
+    let mut adj = Vec::with_capacity(2 * edges.len());
+    for mut row in rows {
+        row.sort_unstable_by_key(|&(v, _)| v);
+        adj.extend(row);
+    }
+    Ok((adj_ptr, adj))
+}
+
 /// An integer Ising model in milli, with a symmetric adjacency for local
 /// fields.
 #[derive(Clone, Debug)]
@@ -139,50 +184,24 @@ impl Ising {
     /// weight `sum |h| + sum |J|` above `i64::MAX / 8`. Every energy and every
     /// move delta is bounded by four times that weight.
     pub fn new(h: &[i64], edges: &[(u32, u32)], j: &[i64]) -> Result<Self, ModelError> {
-        if edges.len() != j.len() {
-            return Err(ModelError::Lengths);
-        }
-        let n = h.len();
-        let mut seen = HashSet::with_capacity(edges.len());
-        let mut degree = vec![0_usize; n];
-        for (at, &(u, v)) in edges.iter().enumerate() {
-            if u as usize >= n || v as usize >= n {
-                return Err(ModelError::Node { index: at });
-            }
-            if u == v {
-                return Err(ModelError::SelfLoop { index: at });
-            }
-            if !seen.insert((u.min(v), u.max(v))) {
-                return Err(ModelError::DuplicateEdge { index: at });
-            }
-            degree[u as usize] += 1;
-            degree[v as usize] += 1;
-        }
-        let weight: i128 = h.iter().chain(j).map(|&x| i128::from(x).abs()).sum();
-        if weight > i128::from(i64::MAX / 8) {
-            return Err(ModelError::Overflow);
-        }
-        let mut adj_ptr = Vec::with_capacity(n + 1);
-        adj_ptr.push(0);
-        for d in &degree {
-            adj_ptr.push(adj_ptr[adj_ptr.len() - 1] + d);
-        }
-        // Each row lists its neighbours in ascending order, like a CSR matrix.
-        let mut rows: Vec<Vec<(u32, i64)>> =
-            degree.iter().map(|&d| Vec::with_capacity(d)).collect();
-        for (&(u, v), &jv) in edges.iter().zip(j) {
-            rows[u as usize].push((v, jv));
-            rows[v as usize].push((u, jv));
-        }
-        let mut adj = Vec::with_capacity(2 * edges.len());
-        for mut row in rows {
-            row.sort_unstable_by_key(|&(v, _)| v);
-            adj.extend(row);
-        }
+        Self::from_owned(h.to_vec(), edges.to_vec(), j.to_vec())
+    }
+
+    /// Check the owned vectors and keep them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ising::new`].
+    pub(super) fn from_owned(
+        h: Vec<i64>,
+        edges: Vec<(u32, u32)>,
+        j: Vec<i64>,
+    ) -> Result<Self, ModelError> {
+        let (adj_ptr, adj) = adjacency(&h, &edges, &j)?;
         Ok(Self {
-            h: h.to_vec(),
-            edges: edges.to_vec(),
-            j: j.to_vec(),
+            h,
+            edges,
+            j,
             adj_ptr,
             adj,
         })
@@ -205,6 +224,22 @@ impl Ising {
             .map(|(&(u, v), &j)| j * i64::from(s[u as usize]) * i64::from(s[v as usize]))
             .sum();
         fields + couplings
+    }
+
+    /// Check that `s` has one `±1` spin per node.
+    ///
+    /// # Errors
+    ///
+    /// [`DescentError::Length`] or [`DescentError::Value`]. The length is
+    /// checked first, then the first spin that is not `1` or `-1`.
+    pub(super) fn check_spins(&self, s: &[i8]) -> Result<(), DescentError> {
+        if s.len() != self.h.len() {
+            return Err(DescentError::Length);
+        }
+        match s.iter().position(|&x| x != 1 && x != -1) {
+            Some(node) => Err(DescentError::Value { node }),
+            None => Ok(()),
+        }
     }
 
     /// The neighbours of `u` with their couplings, in ascending node order.
@@ -377,16 +412,6 @@ pub struct Greedy {
     inner: Vec<(u32, u32, i64)>,
 }
 
-fn single_moves(n: usize, with_singles: bool) -> Result<Vec<Vec<u32>>, MoveError> {
-    if !with_singles {
-        return Ok(Vec::new());
-    }
-    (0..n)
-        .map(|i| u32::try_from(i).map(|i| vec![i]))
-        .collect::<Result<_, _>>()
-        .map_err(|_| MoveError::Node { node: u32::MAX })
-}
-
 #[derive(Default)]
 struct MoveList {
     mv_ptr: Vec<usize>,
@@ -434,10 +459,10 @@ impl Greedy {
     ///
     /// # Errors
     ///
-    /// [`MoveError::Node`] when a move names a node outside the model.
+    /// [`MoveError::Node`] when a move names a node outside the model, and
+    /// [`MoveError::Repeat`] when a move names a node twice.
     pub fn new(ising: Ising, moves: &[Vec<u32>], with_singles: bool) -> Result<Self, MoveError> {
         let n = ising.num_nodes();
-        let singles = single_moves(n, with_singles)?;
         let mut built = MoveList {
             mv_ptr: vec![0],
             in_ptr: vec![0],
@@ -446,8 +471,17 @@ impl Greedy {
         // `mark[i]` is one past the last move that holds node `i`, so a member
         // seen twice and an edge inside a move are found in O(degree).
         let mut mark = vec![0_usize; n];
-        for (m, members) in singles.iter().chain(moves).enumerate() {
+        let mut m = 0;
+        if with_singles {
+            for i in 0..n {
+                let node = u32::try_from(i).map_err(|_| MoveError::Node { node: u32::MAX })?;
+                built.push(&ising, &mut mark, m, &[node])?;
+                m += 1;
+            }
+        }
+        for members in moves {
             built.push(&ising, &mut mark, m, members)?;
+            m += 1;
         }
         Ok(Self {
             ising,
@@ -506,13 +540,7 @@ impl Greedy {
     ///
     /// [`DescentError::Length`] or [`DescentError::Value`].
     pub fn check(&self, s: &[i8]) -> Result<(), DescentError> {
-        if s.len() != self.ising.num_nodes() {
-            return Err(DescentError::Length);
-        }
-        match s.iter().position(|&x| x != 1 && x != -1) {
-            Some(node) => Err(DescentError::Value { node }),
-            None => Ok(()),
-        }
+        self.ising.check_spins(s)
     }
 
     /// Descend from `s` in place and return the number of applied moves. The

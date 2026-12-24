@@ -307,8 +307,11 @@ fn the_pipeline_descends_family_jobs_with_metadata_tiles_and_declines_a_mismatch
             panic!("job {id} completes");
         };
         let expected = descend(&plan, &raw, seed, 1, None).unwrap();
-        let spins: Vec<Vec<i8>> = reads.iter().map(|r| r.spins.clone()).collect();
-        assert_eq!(spins, expected.reads, "job {id}");
+        assert_eq!(
+            reads.iter().map(|r| r.spins.as_slice()).collect::<Vec<_>>(),
+            expected.reads.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            "job {id}"
+        );
         check_rescored(&graph, reads, &raw);
     }
 }
@@ -443,8 +446,13 @@ fn the_wrapper_returns_exact_energies_never_above_the_raw_best() {
     check_rescored(&graph, &direct, &raw);
     let plan = Plan::new(&graph, None, None).unwrap();
     let expected = descend(&plan, &raw, record.loop_seed, 1, None).unwrap();
-    let spins: Vec<Vec<i8>> = direct.iter().map(|r| r.spins.clone()).collect();
-    assert_eq!(spins, expected.reads);
+    assert_eq!(
+        direct
+            .iter()
+            .map(|r| r.spins.as_slice())
+            .collect::<Vec<_>>(),
+        expected.reads.iter().map(Vec::as_slice).collect::<Vec<_>>()
+    );
 
     // The stream path gives the same reads.
     let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
@@ -505,8 +513,10 @@ fn a_descent_failure_returns_the_raw_kernel_reads() {
     let reads = sampler
         .sample(&graph, &SampleParams::default())
         .expect("the raw reads, not a fault");
-    let spins: Vec<Vec<i8>> = reads.iter().map(|r| r.spins.clone()).collect();
-    assert_eq!(spins, raw);
+    assert_eq!(
+        reads.iter().map(|r| r.spins.as_slice()).collect::<Vec<_>>(),
+        raw.iter().map(Vec::as_slice).collect::<Vec<_>>()
+    );
     // A job above the size gate also returns its raw reads.
     let big = IsingGraph::new(vec![0.0; MAX_DESCENT_NODES + 1], Vec::new(), Vec::new());
     assert!(matches!(

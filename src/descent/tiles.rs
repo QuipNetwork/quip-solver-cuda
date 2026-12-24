@@ -281,3 +281,81 @@ pub fn recover_tiles(
     }
     Ok(tiles)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tiles;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, FileFailurePersistence};
+
+    const NODES: usize = 64;
+
+    fn quiet() -> Config {
+        Config::with_failure_persistence(FileFailurePersistence::Off)
+    }
+
+    fn encode(tiles: &[[u32; 4]]) -> Vec<u8> {
+        let count = u32::try_from(tiles.len()).expect("tile count fits u32");
+        let mut bytes = count.to_le_bytes().to_vec();
+        for tile in tiles {
+            for node in tile {
+                bytes.extend(node.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn tiles_from(nodes: &[u32]) -> Vec<[u32; 4]> {
+        nodes
+            .chunks_exact(4)
+            .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3]])
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(quiet())]
+        #[test]
+        fn sorted_tiles_round_trip_and_reject_mutations(
+            raw in prop::collection::vec(0u32..32, 4..20),
+        ) {
+            let mut nodes = raw;
+            nodes.sort_unstable();
+            nodes.dedup();
+            prop_assume!(nodes.len() >= 4);
+            let tiles = tiles_from(&nodes);
+            prop_assume!(!tiles.is_empty());
+            let bytes = encode(&tiles);
+            prop_assert_eq!(&parse_tiles(&bytes, NODES).unwrap(), &tiles);
+
+            let mut wrong_count = bytes.clone();
+            let count = u32::from_le_bytes(wrong_count[..4].try_into().unwrap());
+            wrong_count[..4].copy_from_slice(&count.saturating_add(1).to_le_bytes());
+            prop_assert!(parse_tiles(&wrong_count, NODES).is_none());
+
+            let mut partial = bytes.clone();
+            partial.push(0);
+            prop_assert!(parse_tiles(&partial, NODES).is_none());
+
+            let mut shortened = bytes;
+            shortened.truncate(shortened.len() - 4);
+            prop_assert!(parse_tiles(&shortened, NODES).is_none());
+
+            let mut out_of_range = tiles.clone();
+            out_of_range[0][3] = u32::try_from(NODES).unwrap();
+            prop_assert!(parse_tiles(&encode(&out_of_range), NODES).is_none());
+
+            let mut repeated = tiles.clone();
+            let last = *repeated.last().unwrap();
+            repeated.push(last);
+            prop_assert!(parse_tiles(&encode(&repeated), NODES).is_none());
+
+            let mut disordered = tiles;
+            if disordered.len() >= 2 {
+                disordered.swap(0, 1);
+            } else {
+                disordered[0].reverse();
+            }
+            prop_assert!(parse_tiles(&encode(&disordered), NODES).is_none());
+        }
+    }
+}

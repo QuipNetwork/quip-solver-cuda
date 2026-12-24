@@ -1,8 +1,8 @@
 //! Shared flow-loop problem, score, and layout types.
 //!
 //! The sampler and the device import this leaf directly. The parent re-exports
-//! the public names. Metadata section lookup stays on the parent until the
-//! shared reader lands.
+//! the public names. Section lookup uses the shared metadata reader. The flow
+//! weight comes from that same section read.
 
 use crate::capacity::{flow_loop_footprint, Footprint};
 use quip_solver_core::ising_generators::descriptor::Contract;
@@ -11,7 +11,7 @@ use quip_solver_core::ising_generators::square::{Axis, Boundary};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::task::{self, LinkTask, Mode, TaskError};
+use super::task::{self, DecodedTask, LinkTask, TaskError};
 
 /// Score ordered first by pin loss, then by mismatched link costs.
 /// CPU-12 flow_loops.rs:94-136.
@@ -209,14 +209,9 @@ impl FlowProblem {
         params: &[u8],
         instance: &Instance,
     ) -> Result<Self, LoopError> {
-        let (mode, task) = LinkTask::from_instance(contract, params, instance)?;
-        let weight = match mode {
-            Mode::FlowStatic => {
-                let bytes = crate::metadata::section(instance.metadata(), task::KIND_FLOW)
-                    .ok_or(TaskError::Metadata)?;
-                u64::from_le_bytes(bytes[..8].try_into().map_err(|_| TaskError::Metadata)?)
-            }
-            Mode::AdaptedP => 250,
+        let (task, weight) = match task::decode_instance(contract, params, instance)? {
+            DecodedTask::Flow { task, weight } => (task, weight),
+            DecodedTask::Adapted { task } => (task, 250),
         };
         let mut gaps = 0_u64;
         for (v, label) in (0_u32..).zip(task.labels()) {

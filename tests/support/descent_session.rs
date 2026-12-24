@@ -26,6 +26,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 type Contexts = Vec<FamilyContext>;
 
+/// The session clones this sampler into workers. The test keeps the `Arc` so
+/// it can read the contexts those workers recorded.
 struct Capture(Arc<Mutex<Contexts>>);
 
 impl Sampler for Capture {
@@ -176,6 +178,7 @@ pub(super) fn contexts(bindings: &[(Vec<u8>, Instance)]) -> Contexts {
                     .add_service(MinerServiceServer::new(Coordinator(jobs)))
                     .serve_with_incoming(incoming),
             );
+            // The cloned sampler records into the handle the test reads below.
             let sampler = Capture(Arc::clone(&captured));
             // The local coordinator uses no account credentials.
             assert!(

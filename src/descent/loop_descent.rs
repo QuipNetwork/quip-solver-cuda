@@ -299,24 +299,6 @@ impl Walk<'_> {
     }
 }
 
-/// Run the worm descent on each read in place, one random stream across the
-/// reads, and return the number of kept worms (greedy.c:102-228).
-///
-/// # Errors
-///
-/// [`DescentError::Length`] or [`DescentError::Value`] when a read does not
-/// fit the model, and [`DescentError::Cancelled`] when the token abandons
-/// the watermark. The token is checked before each sweep.
-fn check_read(spins: &[i8], nodes: usize) -> Result<(), DescentError> {
-    if spins.len() != nodes {
-        return Err(DescentError::Length);
-    }
-    if let Some(node) = spins.iter().position(|&x| x != 1 && x != -1) {
-        return Err(DescentError::Value { node });
-    }
-    Ok(())
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the remainder is at most i, a usize"
@@ -379,7 +361,7 @@ pub fn loop_descent(
     let mut accepted = 0;
     let mut order: Vec<u32> = Vec::with_capacity(tiles.tiled.len());
     for spins in reads.iter_mut() {
-        check_read(spins, nodes)?;
+        ising.check_spins(spins)?;
         let fields = (0..nodes).map(|i| ising.field(spins, i)).collect();
         let mut walk = Walk {
             ising,
@@ -417,16 +399,19 @@ fn nat_round(
     reads: &mut [Vec<i8>],
     limits: LoopLimits,
     seed: u64,
-    energies: &mut Vec<i64>,
+    energies: &mut [i64],
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<bool, DescentError> {
     loop_descent(greedy.ising(), tiles, reads, limits, seed, cancel)?;
     for s in reads.iter_mut() {
         greedy.descend(s, cancel)?;
     }
-    let next: Vec<i64> = reads.iter().map(|s| greedy.ising().energy(s)).collect();
-    let changed = next != *energies;
-    *energies = next;
+    let mut changed = false;
+    for (slot, read) in energies.iter_mut().zip(reads.iter()) {
+        let next = greedy.ising().energy(read);
+        changed |= next != *slot;
+        *slot = next;
+    }
     Ok(changed)
 }
 

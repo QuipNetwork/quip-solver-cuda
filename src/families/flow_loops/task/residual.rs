@@ -72,7 +72,9 @@ impl ResidualNetwork {
     ///
     /// # Errors
     ///
-    /// [`FlowError::Overflow`] when `nodes` does not fit `u32`.
+    /// [`FlowError::Overflow`] when `nodes` does not fit `u32`, and when
+    /// `nodes` is `u32::MAX`. That value is the unreached-node sentinel, so
+    /// the network rejects it even though it fits `u32`.
     pub fn new(nodes: usize) -> Result<Self, FlowError> {
         if u32::try_from(nodes).map_or(true, |n| n == NONE) {
             return Err(FlowError::Overflow);
@@ -172,11 +174,13 @@ impl ResidualNetwork {
         let mut dist = vec![i64::MAX; self.out.len()];
         let mut prev = vec![NONE; self.out.len()];
         let mut augmentations = 0_u64;
+        let mut heap = BinaryHeap::new();
         while excess.iter().any(|&x| x > 0) {
             if cancelled() {
                 return Err(FlowError::Cancelled);
             }
-            let Some(target) = self.shortest_path(&excess, &potentials, &mut dist, &mut prev)?
+            let Some(target) =
+                self.shortest_path(&excess, &potentials, &mut dist, &mut prev, &mut heap)?
             else {
                 return self.cut(&dist).map(Solved::Infeasible);
             };
@@ -219,10 +223,11 @@ impl ResidualNetwork {
         potentials: &[i64],
         dist: &mut [i64],
         prev: &mut [u32],
+        heap: &mut BinaryHeap<Reverse<(i64, usize)>>,
     ) -> Result<Option<usize>, FlowError> {
         dist.fill(i64::MAX);
         prev.fill(NONE);
-        let mut heap = BinaryHeap::new();
+        heap.clear();
         for (v, &x) in excess.iter().enumerate() {
             if x > 0 {
                 dist[v] = 0;
@@ -236,7 +241,7 @@ impl ResidualNetwork {
             if excess[u] < 0 {
                 return Ok(Some(u));
             }
-            self.relax(u, d, potentials, dist, prev, &mut heap)?;
+            self.relax(u, d, potentials, dist, prev, heap)?;
         }
         Ok(None)
     }
@@ -398,5 +403,186 @@ impl ResidualNetwork {
             }
         }
         Ok(cost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FlowError, ResidualNetwork, Solved};
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, FileFailurePersistence};
+
+    fn quiet() -> Config {
+        Config::with_failure_persistence(FileFailurePersistence::Off)
+    }
+
+    fn forward_arcs(net: &ResidualNetwork) -> Vec<(u32, usize, usize, i64)> {
+        (0..net.head.len())
+            .step_by(2)
+            .map(|index| {
+                assert_eq!(net.cap[index + 1], 0);
+                (
+                    net.cap[index],
+                    usize::try_from(net.tail(index)).expect("node"),
+                    usize::try_from(net.head[index]).expect("node"),
+                    net.cost[index],
+                )
+            })
+            .collect()
+    }
+
+    fn min_feasible(net: &ResidualNetwork) -> Option<i64> {
+        let arcs = forward_arcs(net);
+        let mut flow = vec![0_u32; arcs.len()];
+        let mut best = None;
+        search(&arcs, &net.supply, net.nodes(), &mut flow, 0, &mut best);
+        best
+    }
+
+    fn search(
+        arcs: &[(u32, usize, usize, i64)],
+        supply: &[i64],
+        nodes: usize,
+        flow: &mut [u32],
+        index: usize,
+        best: &mut Option<i64>,
+    ) {
+        if index == arcs.len() {
+            let mut balance = vec![0_i64; nodes];
+            let mut cost = 0_i64;
+            for (&amount, &(_, tail, head, arc_cost)) in flow.iter().zip(arcs) {
+                let units = i64::from(amount);
+                balance[tail] += units;
+                balance[head] -= units;
+                cost += units * arc_cost;
+            }
+            if balance == supply {
+                *best = Some(best.map_or(cost, |old| old.min(cost)));
+            }
+            return;
+        }
+        for amount in 0..=arcs[index].0 {
+            flow[index] = amount;
+            search(arcs, supply, nodes, flow, index + 1, best);
+        }
+    }
+
+    fn assert_certificate(net: &ResidualNetwork) {
+        let expected = min_feasible(net);
+        let mut solved = net.clone();
+        let result = solved.solve(&mut || false).expect("small network");
+        match (expected, result) {
+            (Some(cost), Solved::Optimal(cert)) => {
+                assert_eq!(cert.cost, cost);
+                assert_eq!(solved.certify(&cert.potentials).expect("certificate"), cost);
+            }
+            (None, Solved::Infeasible(cut)) => assert!(cut.required > cut.capacity),
+            (expected, result) => panic!("expected {expected:?}, solver returned {result:?}"),
+        }
+    }
+
+    fn small_network() -> impl Strategy<Value = ResidualNetwork> {
+        (1usize..4).prop_flat_map(|nodes| {
+            (
+                Just(nodes),
+                prop::collection::vec((0..nodes, 0u32..=2, -4i64..=4), 0..4),
+                prop::collection::vec(-2i64..=2, nodes.saturating_sub(1)),
+            )
+                .prop_map(move |(nodes, arcs, prefix)| {
+                    let sum: i64 = prefix.iter().sum();
+                    let mut supply = prefix;
+                    supply.push(sum.checked_neg().expect("supply sum fits"));
+                    let mut net = ResidualNetwork::new(nodes).expect("node count");
+                    if nodes >= 2 {
+                        for (tail, capacity, cost) in arcs {
+                            let head = (tail + 1) % nodes;
+                            net.add_arc(
+                                u32::try_from(tail).expect("tail"),
+                                u32::try_from(head).expect("head"),
+                                capacity,
+                                cost,
+                            )
+                            .expect("arc");
+                        }
+                    }
+                    for (node, amount) in supply.into_iter().enumerate() {
+                        net.add_supply(u32::try_from(node).expect("node"), amount)
+                            .expect("supply");
+                    }
+                    net
+                })
+        })
+    }
+
+    proptest! {
+        #![proptest_config(quiet())]
+        #[test]
+        fn residual_certificates_match_exhaustive_flows(net in small_network()) {
+            assert_certificate(&net);
+        }
+    }
+
+    #[test]
+    fn parallel_arcs_prefer_the_lower_cost() {
+        let mut net = ResidualNetwork::new(2).unwrap();
+        net.add_arc(0, 1, 2, 3).unwrap();
+        net.add_arc(0, 1, 2, 1).unwrap();
+        net.add_supply(0, 3).unwrap();
+        net.add_supply(1, -3).unwrap();
+        assert_certificate(&net);
+    }
+
+    #[test]
+    fn unmet_capacity_is_an_infeasible_cut() {
+        let mut net = ResidualNetwork::new(2).unwrap();
+        net.add_arc(0, 1, 1, 4).unwrap();
+        net.add_supply(0, 2).unwrap();
+        net.add_supply(1, -2).unwrap();
+        assert_certificate(&net);
+    }
+
+    #[test]
+    fn certify_rejects_a_bad_certificate() {
+        let net = ResidualNetwork::new(2).unwrap();
+        assert!(matches!(net.certify(&[0]), Err(FlowError::Certificate(_))));
+        assert_eq!(net.certify(&[0, 0]).unwrap(), 0);
+        let mut unmet = ResidualNetwork::new(2).unwrap();
+        unmet.add_supply(0, 1).unwrap();
+        unmet.add_supply(1, -1).unwrap();
+        assert!(matches!(
+            unmet.certify(&[0, 0]),
+            Err(FlowError::Certificate(_))
+        ));
+        let mut reduced = ResidualNetwork::new(2).unwrap();
+        reduced.add_arc(0, 1, 1, 0).unwrap();
+        assert!(matches!(
+            reduced.certify(&[0, 1]),
+            Err(FlowError::Certificate(_))
+        ));
+    }
+
+    #[test]
+    fn cancellation_stops_the_solve() {
+        let mut net = ResidualNetwork::new(2).unwrap();
+        net.add_arc(0, 1, 1, 1).unwrap();
+        net.add_supply(0, 1).unwrap();
+        net.add_supply(1, -1).unwrap();
+        assert!(matches!(net.solve(&mut || true), Err(FlowError::Cancelled)));
+    }
+
+    #[test]
+    fn arithmetic_limits_return_overflow() {
+        assert!(matches!(
+            ResidualNetwork::new(usize::try_from(u32::MAX).unwrap()),
+            Err(FlowError::Overflow)
+        ));
+        let mut net = ResidualNetwork::new(1).unwrap();
+        net.add_supply(0, i64::MAX).unwrap();
+        assert!(matches!(net.add_supply(0, 1), Err(FlowError::Overflow)));
+        let mut net = ResidualNetwork::new(2).unwrap();
+        assert!(matches!(
+            net.add_arc(0, 1, 1, i64::MIN),
+            Err(FlowError::Overflow)
+        ));
     }
 }
