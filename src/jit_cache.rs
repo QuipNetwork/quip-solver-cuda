@@ -15,7 +15,7 @@
 //! incompatible cache file never hard-fails: the module-load error is caught
 //! and the kernel is recompiled from source.
 
-use crate::cuda_device::CudaError;
+use crate::cuda_error::CudaError;
 use cudarc::driver::{CudaContext, CudaModule};
 use cudarc::nvrtc::Ptx;
 use std::collections::hash_map::DefaultHasher;

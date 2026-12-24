@@ -22,7 +22,7 @@ use crate::cuda_device::{CudaDevice, MsaLane, DEFAULT_MSA_LANE};
 use crate::driver_budget::{Bucket, DriverBudget};
 use crate::kernel::KernelKind;
 use crate::nvml_gov::UtilGovernor;
-use crate::sampler::SampleError;
+use crate::sample_error::SampleError;
 use crate::stream_pool::SessionStreams;
 use crate::topology::{fill_coefficients, SelfFeedingTopology};
 use cudarc::driver::sys::CUevent_flags;
@@ -39,6 +39,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::trace_span;
+
+mod compat;
+mod planning;
+mod slots;
+
+#[cfg(test)]
+use compat::JobPlan;
+use compat::SessionKey;
+#[cfg(test)]
+use planning::session_shape_and_storage;
+#[cfg(test)]
+use planning::PAIR_SCAN_COUNT;
+use planning::{check_session_capacity, session_topology, PlanRequest};
+use slots::{ActiveSlot, SlotState};
 
 const CTRL_STRIDE: usize = 8;
 const CTRL_EXIT_NOW: usize = 6;
@@ -683,152 +697,6 @@ impl AlgoState {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static PAIR_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn has_repeated_pairs(graph: &IsingGraph) -> Result<bool, SampleError> {
-    #[cfg(test)]
-    PAIR_SCAN_COUNT.set(PAIR_SCAN_COUNT.get() + 1);
-    let n = graph.num_nodes();
-    let nnz = n
-        .checked_mul(n)
-        .ok_or_else(|| SampleError::Unsupported("dense matrix size overflow".into()))?;
-    to_kernel_i32("dense matrix elements", nnz)?;
-    let mut seen = vec![0u8; nnz.div_ceil(8)];
-    for &(u, v) in graph.edges.iter() {
-        if u >= n || v >= n {
-            return Err(SampleError::Unsupported(
-                "dense edge endpoint is outside the graph".into(),
-            ));
-        }
-        let pair = u.min(v) * n + u.max(v);
-        if seen[pair / 8] & (1 << (pair % 8)) != 0 {
-            return Ok(true);
-        }
-        seen[pair / 8] |= 1 << (pair % 8);
-    }
-    Ok(false)
-}
-
-fn session_shape_and_storage(
-    limits: &capacity::DeviceLimits,
-    kernel: KernelKind,
-    graph: &IsingGraph,
-    forced: Option<capacity::Storage>,
-    reads: usize,
-    betas: usize,
-    precision: capacity::Precision,
-) -> Result<(capacity::ModelShape, capacity::Storage), SampleError> {
-    let n = graph.num_nodes();
-    let mut degrees = vec![0usize; n];
-    for &(u, v) in graph.edges.iter() {
-        if let Some(degree) = degrees.get_mut(u) {
-            *degree += 1;
-        }
-        if v != u {
-            if let Some(degree) = degrees.get_mut(v) {
-                *degree += 1;
-            }
-        }
-    }
-    let max_degree = degrees.into_iter().max().unwrap_or(0);
-    let shape = capacity::ModelShape {
-        nodes: n,
-        couplers: graph.edges.len(),
-        max_degree,
-    };
-    let mut storage = forced
-        .unwrap_or_else(|| capacity::route_storage(kernel, shape, precision, reads, betas, limits));
-    // Automatic dense candidates fall back to sparse on repeated coupler pairs.
-    if forced.is_none() && storage == capacity::Storage::Dense && has_repeated_pairs(graph)? {
-        storage = capacity::Storage::Sparse;
-    }
-    Ok((shape, storage))
-}
-
-/// Dense matrices use row-major positions. Gibbs uses one node per colour.
-fn session_topology(
-    device: &CudaDevice,
-    kernel: KernelKind,
-    graph: &IsingGraph,
-    forced: Option<capacity::Storage>,
-    reads: usize,
-    betas: usize,
-    arithmetic: SessionArithmetic,
-) -> Result<SelfFeedingTopology, SampleError> {
-    let n = graph.num_nodes();
-    let (shape, storage) = session_shape_and_storage(
-        &device.limits,
-        kernel,
-        graph,
-        forced,
-        reads,
-        betas,
-        capacity::Precision::from_plan(arithmetic.coefficients, true),
-    )?;
-    check_model_capacity(
-        device,
-        kernel,
-        shape,
-        storage,
-        reads,
-        betas,
-        arithmetic.normalized(),
-    )?;
-    if storage == capacity::Storage::Sparse {
-        let topology = SelfFeedingTopology::build(graph);
-        check_real_session_fields(kernel, arithmetic.coefficients.path, &topology, graph)?;
-        return Ok(topology);
-    }
-    let nnz = n
-        .checked_mul(n)
-        .ok_or_else(|| SampleError::Unsupported("dense matrix size overflow".into()))?;
-    to_kernel_i32("dense matrix elements", nnz)?;
-    // Automatic dense routes already passed the pair scan.
-    let mut seen = forced.is_some().then(|| vec![0u8; nnz.div_ceil(8)]);
-    let mut edge_pos = Vec::with_capacity(graph.edges.len());
-    for &(u, v) in graph.edges.iter() {
-        if u >= n || v >= n {
-            return Err(SampleError::Unsupported(
-                "dense edge endpoint is outside the graph".into(),
-            ));
-        }
-        let ij = u * n + v;
-        let ji = v * n + u;
-        if let Some(seen) = &mut seen {
-            if seen[ij / 8] & (1 << (ij % 8)) != 0 {
-                return Err(SampleError::Unsupported(
-                    "dense storage requires unique couplers".into(),
-                ));
-            }
-            seen[ij / 8] |= 1 << (ij % 8);
-            seen[ji / 8] |= 1 << (ji % 8);
-        }
-        edge_pos.push((u32::try_from(ij).unwrap(), u32::try_from(ji).unwrap()));
-    }
-    let topology = SelfFeedingTopology {
-        n,
-        nnz,
-        row_ptr: vec![],
-        col_ind: vec![],
-        edge_pos,
-        colors: if kernel == KernelKind::Gibbs {
-            crate::topology::ColorBlocks::serial(n)
-        } else {
-            crate::topology::ColorBlocks {
-                starts: vec![],
-                counts: vec![],
-                nodes: vec![],
-                num_colors: 0,
-            }
-        },
-    };
-    check_real_session_fields(kernel, arithmetic.coefficients.path, &topology, graph)?;
-    Ok(topology)
-}
-
 fn build_msa_dense_state(
     stream: &Arc<CudaStream>,
     n: usize,
@@ -1125,102 +993,6 @@ fn build_algo_state(
     }
 }
 
-/// Check session capacity before taking streams or allocating device buffers.
-fn check_model_capacity(
-    device: &CudaDevice,
-    kernel: KernelKind,
-    shape: capacity::ModelShape,
-    storage: capacity::Storage,
-    reads: usize,
-    betas: usize,
-    arithmetic: SessionArithmetic,
-) -> Result<(), SampleError> {
-    let n = shape.nodes;
-    let plan = arithmetic.coefficients;
-    // The legacy f32 lane still holds i32 coefficients but omits integer tables.
-    let precision = if kernel == KernelKind::Msa
-        && plan.path == CoefficientPath::Wide
-        && arithmetic.msa_lane == Some(MsaLane::F32)
-    {
-        capacity::Precision::Float32
-    } else {
-        capacity::Precision::from_plan(plan, true)
-    };
-    let footprint = if kernel == KernelKind::Sa {
-        capacity::sa_footprint(shape, precision, storage, reads, betas, &device.limits)
-    } else if kernel == KernelKind::Gibbs {
-        capacity::gibbs_footprint_with_shared_cap(
-            shape,
-            precision,
-            storage,
-            reads,
-            betas,
-            &device.limits,
-            device.gibbs_shared_spins_cap,
-        )
-    } else {
-        capacity::msa_footprint_with_shared_cap(
-            shape,
-            precision,
-            storage,
-            reads,
-            betas,
-            &device.limits,
-            device.msa_shared_spins_cap,
-        )
-    };
-    let required_bytes = footprint.total();
-    let available_bytes = device.limits.usable_bytes();
-    if required_bytes > available_bytes {
-        return Err(SampleError::ModelExceedsDeviceMemory {
-            nodes: shape.nodes,
-            couplers: shape.couplers,
-            required_bytes,
-            available_bytes,
-            instances: footprint.instances,
-        });
-    }
-    // Defense in depth: the backend identity's `max_nodes` already rejects
-    // an oversized job in `job.rs` before it reaches the sampler. This
-    // catches any future drift between what the identity advertises and
-    // the capacity the kernel was actually compiled for, before it becomes
-    // a kernel-side buffer overrun instead of a clean error.
-    if n > device.max_nodes {
-        return Err(SampleError::GraphTooLarge {
-            n,
-            limit: device.max_nodes,
-        });
-    }
-    Ok(())
-}
-
-fn check_session_capacity(
-    device: &CudaDevice,
-    kernel: KernelKind,
-    topology: &SelfFeedingTopology,
-    reads: usize,
-    betas: usize,
-    arithmetic: SessionArithmetic,
-) -> Result<(), SampleError> {
-    check_model_capacity(
-        device,
-        kernel,
-        capacity::ModelShape {
-            nodes: topology.n,
-            couplers: topology.edge_pos.len(),
-            max_degree: topology.max_degree(),
-        },
-        if topology.row_ptr.is_empty() {
-            capacity::Storage::Dense
-        } else {
-            capacity::Storage::Sparse
-        },
-        reads,
-        betas,
-        arithmetic,
-    )
-}
-
 impl<'a> SelfFeedingSession<'a> {
     fn build(
         device: &'a CudaDevice,
@@ -1236,12 +1008,8 @@ impl<'a> SelfFeedingSession<'a> {
         let plan = arithmetic.coefficients;
         let n = topology.n;
         check_session_capacity(
-            device,
-            kernel,
+            &PlanRequest::new(device, kernel, reads_per_nonce, max_num_betas, arithmetic),
             &topology,
-            reads_per_nonce,
-            max_num_betas,
-            arithmetic,
         )?;
         let nnz_alloc = topology.nnz.max(1);
         let max_packed_size = n.div_ceil(8).max(1);
@@ -2163,106 +1931,6 @@ impl Drop for SelfFeedingSession<'_> {
     }
 }
 
-/// Structural + sampling-config identity a self-feeding session is built
-/// for. A job can reuse the running session iff it matches: same graph
-/// (topology, so the CSR/coloring/edge positions stay valid) and same rung
-/// count (so its ladder fits its slot). The beta range and the schedule kind
-/// are the job's own: every slot carries its ladder. `num_reads` only needs
-/// to fit under the session's established per-slot capacity.
-#[derive(Clone)]
-struct SessionKey {
-    n: usize,
-    edges: Arc<[(usize, usize)]>,
-    reads_per_nonce: usize,
-    num_sweeps: usize,
-    sweeps_per_beta: usize,
-    /// Path and scale every job in the session runs at. A job on another
-    /// path needs another kernel.
-    plan: SessionArithmetic,
-    kernel: KernelKind,
-}
-
-/// Arithmetic validated for one admitted job.
-#[derive(Clone, Copy)]
-struct JobPlan {
-    arithmetic: SessionArithmetic,
-}
-
-impl SessionKey {
-    fn seed(
-        job: &StreamJob,
-        reads_per_nonce: usize,
-        kernel: KernelKind,
-        msa_lane: Option<MsaLane>,
-    ) -> Result<Self, String> {
-        let plan = coefficients::plan(kernel, &job.graph)?;
-        Ok(Self {
-            n: job.graph.h.len(),
-            edges: job.graph.edges.clone(),
-            reads_per_nonce,
-            num_sweeps: job.params.num_sweeps,
-            sweeps_per_beta: job.params.sweeps_per_beta.max(1),
-            plan: SessionArithmetic {
-                coefficients: plan,
-                msa_lane,
-            },
-            kernel,
-        })
-    }
-
-    fn build_session<'a>(
-        &self,
-        device: &'a CudaDevice,
-        graph: &IsingGraph,
-        nonces: usize,
-        betas: usize,
-    ) -> Result<SelfFeedingSession<'a>, SampleError> {
-        let topology = session_topology(
-            device,
-            self.kernel,
-            graph,
-            None,
-            self.reads_per_nonce,
-            betas,
-            self.plan,
-        )?;
-        SelfFeedingSession::build(
-            device,
-            self.kernel,
-            topology,
-            nonces,
-            self.reads_per_nonce,
-            betas,
-            self.plan,
-        )
-    }
-
-    fn plan_for(&self, job: &StreamJob) -> Result<JobPlan, String> {
-        coefficients::plan(self.kernel, &job.graph).map(|coefficients| JobPlan {
-            arithmetic: SessionArithmetic {
-                coefficients,
-                msa_lane: self.plan.msa_lane,
-            },
-        })
-    }
-
-    fn matches(&self, job: &StreamJob, plan: JobPlan) -> bool {
-        self.n == job.graph.h.len()
-            && self.edges == job.graph.edges
-            && self.num_sweeps == job.params.num_sweeps
-            && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
-            && self.plan == plan.arithmetic
-            && job.params.num_reads.max(1) <= self.reads_per_nonce
-    }
-
-    /// The ladder `job` runs in its slot. `job` matches this key, so the
-    /// rung count is the session's.
-    fn ladder(&self, job: &StreamJob) -> Result<Vec<f32>, SampleError> {
-        build_planned_beta_schedule(&job.graph, &job.params, self.plan.coefficients)
-            .map(|(ladder, _)| ladder)
-    }
-}
-
 /// Plan a bench job, forcing weighted MSA at its GCD scale when a lane is given.
 pub(crate) fn bench_plan(
     graph: &IsingGraph,
@@ -2370,17 +2038,20 @@ fn sample_one_planned(
     let limits = algo_limits(kernel);
     let reads_per_nonce = params.num_reads.max(1).min(limits.max_reads);
     let (beta, sweeps_per_beta) = build_planned_beta_schedule(graph, params, plan)?;
+    let arithmetic = SessionArithmetic {
+        coefficients: plan,
+        msa_lane: None,
+    };
     let topology = session_topology(
-        device,
-        kernel,
+        &PlanRequest {
+            device,
+            kernel,
+            reads: reads_per_nonce,
+            betas: beta.len(),
+            arithmetic,
+        },
         graph,
         forced,
-        reads_per_nonce,
-        beta.len(),
-        SessionArithmetic {
-            coefficients: plan,
-            msa_lane: None,
-        },
     )?;
 
     let mut sess = SelfFeedingSession::build(
@@ -2390,10 +2061,7 @@ fn sample_one_planned(
         1,
         reads_per_nonce,
         beta.len(),
-        SessionArithmetic {
-            coefficients: plan,
-            msa_lane: None,
-        },
+        arithmetic,
     )?;
     sess.upload_slot(0, 0, graph, &beta)?;
     let seed = kernel_seed(params.seed);
@@ -2809,17 +2477,20 @@ fn bench_many_planned(
     let limits = algo_limits(kernel);
     let reads_per_nonce = params.num_reads.max(1).min(limits.max_reads);
     let (beta, sweeps_per_beta) = build_planned_beta_schedule(graph, params, plan)?;
+    let arithmetic = SessionArithmetic {
+        coefficients: plan,
+        msa_lane,
+    };
     let topology = session_topology(
-        device,
-        kernel,
+        &PlanRequest {
+            device,
+            kernel,
+            reads: reads_per_nonce,
+            betas: beta.len(),
+            arithmetic,
+        },
         graph,
         None,
-        reads_per_nonce,
-        beta.len(),
-        SessionArithmetic {
-            coefficients: plan,
-            msa_lane,
-        },
     )?;
     let mut sess = SelfFeedingSession::build(
         device,
@@ -2828,10 +2499,7 @@ fn bench_many_planned(
         num_nonces,
         reads_per_nonce,
         beta.len(),
-        SessionArithmetic {
-            coefficients: plan,
-            msa_lane,
-        },
+        arithmetic,
     )?;
 
     // --- Timed upload (beta + slot 0 + exit flag) on the transfer stream. ---
@@ -2879,146 +2547,6 @@ fn bench_many_planned(
             poll_wait_ns,
         },
     ))
-}
-
-/// The job a nonce is currently annealing, the device slot holding it, when
-/// the host admitted it, and when the kernel was first seen to hold it.
-///
-/// `device_access_time_us` counts from `kernel_started`, so it leaves out the
-/// time a job waits for the launch or for the model ahead of it (QUI-2554).
-struct ActiveSlot {
-    slot: u8,
-    job: StreamJob,
-    admitted: Instant,
-    /// The first ctrl poll that showed this slot `SLOT_ACTIVE`. For a slot
-    /// first seen `SLOT_COMPLETE`, the poll before that one.
-    kernel_started: Option<Instant>,
-}
-
-impl ActiveSlot {
-    fn new(slot: u8, job: StreamJob) -> Self {
-        Self {
-            slot,
-            job,
-            admitted: Instant::now(),
-            kernel_started: None,
-        }
-    }
-
-    /// Record the ctrl `state` this slot showed at `polled`. `previous_poll`
-    /// is the poll before it, the latest moment the kernel is known not to
-    /// have started a slot that is first seen complete.
-    fn observe(&mut self, state: i32, polled: Instant, previous_poll: Instant) {
-        if self.kernel_started.is_some() {
-            return;
-        }
-        self.kernel_started = match state {
-            SLOT_ACTIVE => Some(polled),
-            SLOT_COMPLETE => Some(previous_poll.max(self.admitted)),
-            _ => None,
-        };
-    }
-
-    /// Time on the device and time queued before it, for a slot seen complete
-    /// at `completed`. The resolution of both is the poll interval.
-    fn device_and_queue(&self, completed: Instant) -> (Duration, Duration) {
-        let started = self.kernel_started.unwrap_or(self.admitted);
-        (
-            completed.saturating_duration_since(started),
-            started.saturating_duration_since(self.admitted),
-        )
-    }
-}
-
-/// Per-nonce ACTIVE/NEXT slot bookkeeping. Port of `GPU/slot_rotation.py`.
-///
-/// Occupancy is encoded exactly once, by the `Option`s: an idle nonce has a
-/// single representation (`None`), and a slot index only exists where a job
-/// exists. There is no `-1` sentinel to cast into a buffer index, so
-/// "occupied" and "which slot" cannot disagree.
-#[derive(Default)]
-struct SlotState {
-    active: Option<ActiveSlot>,
-    next: Option<(u8, StreamJob)>,
-}
-
-impl SlotState {
-    fn is_idle(&self) -> bool {
-        self.active.is_none()
-    }
-
-    /// True when this nonce holds no job at all — neither ACTIVE nor NEXT.
-    fn is_vacant(&self) -> bool {
-        self.active.is_none() && self.next.is_none()
-    }
-
-    /// A slot index this nonce is not already using, or `None` if ACTIVE and
-    /// NEXT between them account for every slot.
-    fn free_slot(&self) -> Option<u8> {
-        let active = self.active.as_ref().map(|a| a.slot);
-        let next = self.next.as_ref().map(|(slot, _)| *slot);
-        (0..SLOTS_PER_NONCE).find(|i| Some(*i) != active && Some(*i) != next)
-    }
-
-    /// Where this nonce's next job goes: a free slot while it still has room
-    /// (idle, or running with nothing queued behind), else `None`. This is the
-    /// whole refill decision — "wants a job" and "has somewhere to put it"
-    /// cannot disagree because they are answered together.
-    fn open_slot(&self) -> Option<u8> {
-        if self.active.is_some() && self.next.is_some() {
-            return None;
-        }
-        self.free_slot()
-    }
-
-    /// Take a pulled job: as ACTIVE if this nonce is idle, otherwise as the
-    /// NEXT job queued behind the one already running.
-    fn admit(&mut self, slot: u8, job: StreamJob) {
-        if self.is_idle() {
-            self.assign_active(slot, job);
-        } else {
-            self.assign_next(slot, job);
-        }
-    }
-
-    fn assign_active(&mut self, slot: u8, job: StreamJob) {
-        self.active = Some(ActiveSlot::new(slot, job));
-    }
-
-    fn assign_next(&mut self, slot: u8, job: StreamJob) {
-        self.next = Some((slot, job));
-    }
-
-    /// Retire the ACTIVE job and promote NEXT (if any) into its place.
-    /// Returns the retired job, or `None` if this nonce was already idle.
-    ///
-    /// `nonce_ctrl` is this nonce's ctrl words from the poll at `seen` that
-    /// showed the completion. The kernel claims NEXT as soon as it publishes
-    /// the completion, so that poll usually shows the promoted slot active
-    /// already, and its device clock starts there.
-    fn rotate_on_completion(&mut self, nonce_ctrl: &[i32], seen: Instant) -> Option<ActiveSlot> {
-        let done = self.active.take()?;
-        self.active = self.next.take().map(|(slot, job)| {
-            let mut promoted = ActiveSlot::new(slot, job);
-            promoted.observe(nonce_ctrl[usize::from(slot)], seen, seen);
-            promoted
-        });
-        Some(done)
-    }
-
-    /// Take every job this nonce still holds (ACTIVE then NEXT), leaving it
-    /// idle. Used to reject in-flight work when a session aborts, so no job
-    /// is dropped without a `StreamResult`.
-    fn drain_jobs(&mut self) -> Vec<StreamJob> {
-        let mut jobs = Vec::new();
-        if let Some(active) = self.active.take() {
-            jobs.push(active.job);
-        }
-        if let Some((_, job)) = self.next.take() {
-            jobs.push(job);
-        }
-        jobs
-    }
 }
 
 /// `Sampler::stream_width()` for the CUDA backend: `max_sms / sms_per_nonce`.
@@ -4110,13 +3638,15 @@ mod tests {
                         msa_lane: None,
                     };
                     let topology = session_topology(
-                        &device,
-                        KernelKind::Sa,
+                        &PlanRequest {
+                            device: &device,
+                            kernel: KernelKind::Sa,
+                            reads: 256,
+                            betas: 1,
+                            arithmetic,
+                        },
                         &graph,
                         Some(storage),
-                        256,
-                        1,
-                        arithmetic,
                     )
                     .unwrap();
                     let mut session = SelfFeedingSession::build(
@@ -4211,13 +3741,15 @@ mod tests {
                     msa_lane: None,
                 };
                 let refused = session_topology(
-                    &device,
-                    KernelKind::Sa,
+                    &PlanRequest {
+                        device: &device,
+                        kernel: KernelKind::Sa,
+                        reads: 256,
+                        betas: 1,
+                        arithmetic,
+                    },
                     graph,
                     Some(storage),
-                    256,
-                    1,
-                    arithmetic,
                 );
                 assert!(
                     matches!(refused, Err(SampleError::Unsupported(_))),

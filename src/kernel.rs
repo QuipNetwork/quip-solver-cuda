@@ -8,6 +8,18 @@
 
 use quip_solver_core::quip_proto::v1::Algorithm;
 
+/// Lane arithmetic used by weighted MSA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsaLane {
+    /// Integer-only Metropolis decisions, consistent across GPU models.
+    I32,
+    /// Floating-point Metropolis decisions using `__expf`.
+    F32,
+}
+
+/// I32 is the default selected by `docs/benchmarks/2026-10-msa-weighted-lanes.md`.
+pub const DEFAULT_MSA_LANE: MsaLane = MsaLane::I32;
+
 /// Which self-feeding kernel to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KernelKind {

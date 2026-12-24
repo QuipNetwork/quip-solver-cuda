@@ -26,7 +26,12 @@ pub mod cluster;
 pub mod coefficients;
 pub mod corpus;
 pub mod cuda_device;
+mod cuda_error;
 pub mod descent;
+mod identities;
+pub(crate) mod metadata;
+mod sample_error;
+mod sampler_state;
 // Preserve Metal's estimator arithmetic: counts intentionally become floats,
 // and its probability midpoint stays in [0, 1]. Keep its exact-value tests.
 #[allow(clippy::cast_precision_loss, clippy::manual_midpoint)]
@@ -53,40 +58,19 @@ pub mod streaming;
 pub mod topology;
 pub mod torus;
 
+pub use identities::{
+    cuda_gibbs_identity, cuda_msa_adapt, cuda_msa_identity, cuda_msa_identity_at, cuda_sa_identity,
+};
 pub use kernel::KernelKind;
 pub use quip_solver_core::{IsingGraph, SampleParams, SamplerResult};
 pub use sampler::sample_ising;
+pub use sampler_state::{CudaSampler, MsaSampler};
 pub use streaming::{sample_one_real, RealSample, SampleSet};
 
-use cuda_device::CudaDevice;
-use nvml_gov::UtilGovernor;
 use quip_solver_core::config::{config_override, warn_unknown_fields};
-use quip_solver_core::quip_proto::v1::Backend;
-use quip_solver_core::{
-    BackendIdentity, CancelToken, ModelLimits, SampleError, Sampler, StreamJob, StreamResult,
-    EXACT_COEFFICIENTS_FEATURE, LINEAR_SCHEDULE_FEATURE,
-};
+use quip_solver_core::{CancelToken, SampleError, Sampler, StreamJob, StreamResult};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
-
-/// MSA sampler with backend-owned salt leases and ordinary CUDA job handling.
-pub struct MsaSampler {
-    inner: CudaSampler,
-    turns: lease_turn::LeaseTurns,
-    logged_modes: Mutex<std::collections::HashSet<screen_policy::SelectorKey>>,
-}
-
-impl MsaSampler {
-    /// Bind an MSA device and governor. Lease turns share this device.
-    #[must_use]
-    pub fn new(device: CudaDevice, gov: UtilGovernor, stall: streaming::StallConfig) -> Self {
-        Self {
-            inner: CudaSampler::new(device, gov, KernelKind::Msa, stall),
-            turns: lease_turn::LeaseTurns::default(),
-            logged_modes: Mutex::default(),
-        }
-    }
-}
+use std::sync::PoisonError;
 
 impl Sampler for MsaSampler {
     fn beta_ladder(
@@ -175,16 +159,6 @@ impl Sampler for MsaSampler {
     }
 }
 
-/// Features every kernel advertises: a real `sample_stream` override, the NVML
-/// governor, exact coefficient uploads, and a host-built ladder that honours
-/// `SampleParams::schedule`.
-const FEATURES: &[&str] = &[
-    "streaming",
-    "governor",
-    EXACT_COEFFICIENTS_FEATURE,
-    LINEAR_SCHEDULE_FEATURE,
-];
-
 /// CUDA backend config, parsed from the verbatim `config.toml` subsection in
 /// `Configure.backend_toml`. Unrecognized keys land in `unknown`;
 /// [`warn_unknown_fields`] filters session-level keys (e.g. `num_sweeps`) so
@@ -199,180 +173,6 @@ struct CudaConfig {
     screen: screen_policy::ScreenToml,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
-}
-
-/// CUDA adapt envelope (from `GPU/cuda_miner.py`).
-const CUDA_ADAPT: quip_solver_core::adapt::AdaptBounds = quip_solver_core::adapt::AdaptBounds {
-    min_sweeps: 256,
-    max_sweeps: 2048,
-    min_reads: 64,
-    max_reads: 256,
-    reads_solution_min_factor: 0,
-    reads_solution_max_factor: 0,
-    reads_solution_floor_factor: 0,
-};
-
-/// Narrow a resolved node or coupler limit to the wire type.
-///
-/// Saturating is safe: every value reaching here comes from the capacity
-/// model ([`capacity::resolve`], [`capacity::advertised_couplers`]), which
-/// bounds it by kernel index widths or the device memory budget, below
-/// `u32::MAX`.
-fn identity_limit(limit: usize) -> u32 {
-    u32::try_from(limit).unwrap_or(u32::MAX)
-}
-
-/// Backend identity for `quip-cuda-sa` at its device-memory node limit,
-/// optionally reduced by `--max-nodes`, and its device-memory coupler limit
-/// ([`capacity::advertised_couplers`]). Each model also passes admission
-/// with its own topology, coefficient width, and beta schedule.
-#[must_use]
-pub fn cuda_sa_identity(max_nodes: usize, max_edges: usize) -> BackendIdentity {
-    BackendIdentity {
-        backend: Backend::Cuda,
-        algorithm: KernelKind::Sa.algorithm(),
-        max_nodes: identity_limit(max_nodes),
-        max_edges: identity_limit(max_edges),
-        features: FEATURES,
-        adapt: CUDA_ADAPT,
-        // SA has no degree bound (`Some(0)` is unbounded).
-        limits: ModelLimits {
-            max_degree: Some(0),
-            // The wide path holds a local field up to WIDE_MAX_FIELD milli. Advertise
-            // one milli less because quip-solver-core 0.0.3's --solve conversion
-            // (encoding::float_milli) does not round: 536870.91 units does not multiply
-            // to a whole milli in f64, while 536870.909 does.
-            max_local_field_milli: Some(
-                u32::try_from(coefficients::WIDE_MAX_FIELD - 1).unwrap_or(u32::MAX),
-            ),
-            exact_resolution_milli: Some(1),
-        },
-    }
-}
-
-/// Adapt envelope for `quip-cuda-msa` at `max_reads` reads per nonce.
-///
-/// Reads are pinned: `min_reads` equals `max_reads`, so the controller in
-/// `quip_solver_core::adapt` hands out exactly this count rather than scaling
-/// it with difficulty. The kernel packs 64 replicas into each 64-bit word, so
-/// the count is 64 per replica word the device's opt-in shared memory holds —
-/// 128 on a 99 KB card at Zephyr scale, 64 on a 64 KB Turing card.
-/// `tests/headless_api.rs` pins the numbers together.
-///
-/// Sweeps are far cheaper than in `sa.cu` (one bitwise update serves 64
-/// replicas), so the envelope runs deeper: measured on an RTX 5090 Laptop
-/// against 24 `advantage2-system1` problems (MR !26), the deep-solution rate
-/// keeps improving through 29568 sweeps.
-#[must_use]
-pub const fn cuda_msa_adapt(max_reads: u32) -> quip_solver_core::adapt::AdaptBounds {
-    quip_solver_core::adapt::AdaptBounds {
-        min_sweeps: 7392,
-        max_sweeps: 29568,
-        min_reads: max_reads,
-        max_reads,
-        reads_solution_min_factor: 0,
-        reads_solution_max_factor: 0,
-        reads_solution_floor_factor: 0,
-    }
-}
-
-/// Backend identity for `quip-cuda-msa` at a resolved capacity.
-///
-/// Node and edge limits come from the device's Binary footprint. Spins past
-/// shared memory spill to global memory. Each axis is an independent bound,
-/// and the session checks the full model footprint before allocating.
-#[must_use]
-pub fn cuda_msa_identity(max_nodes: usize, max_edges: usize) -> BackendIdentity {
-    BackendIdentity {
-        backend: Backend::Cuda,
-        algorithm: KernelKind::Msa.algorithm(),
-        max_nodes: identity_limit(max_nodes),
-        max_edges: u32::try_from(max_edges).unwrap_or(u32::MAX),
-        features: FEATURES,
-        adapt: cuda_msa_adapt(u32::try_from(capacity::MSA_MAX_READS).unwrap_or(u32::MAX)),
-        // Unit models run the unit-weight kernel (by sign, 64 lanes per word).
-        // Other models run the weighted kernel at the model's own scale, up to a
-        // local field of 2^24 - 1 milli at scale 1, the worst case.
-        limits: ModelLimits {
-            max_degree: None,
-            max_local_field_milli: Some(
-                u32::try_from(coefficients::MSA_WEIGHTED_MAX_FIELD).unwrap_or(u32::MAX),
-            ),
-            exact_resolution_milli: Some(1),
-        },
-    }
-}
-
-/// Backend identity for `quip-cuda-msa` and `quip-cuda-msa-descent` on a
-/// device with `limits`, the node limit optionally reduced by `--max-nodes`
-/// but never below [`capacity::MSA_DEFAULT_NODES`]. Reads per nonce follow
-/// the device's opt-in shared memory ([`cuda_msa_adapt`]).
-#[must_use]
-pub fn cuda_msa_identity_at(
-    limits: &capacity::DeviceLimits,
-    max_nodes: Option<usize>,
-) -> BackendIdentity {
-    let reads = capacity::max_reads(KernelKind::Msa, limits);
-    let nodes = capacity::msa_max_nodes(limits, reads).min(
-        max_nodes
-            .unwrap_or(usize::MAX)
-            .max(capacity::MSA_DEFAULT_NODES),
-    );
-    let mut identity = cuda_msa_identity(nodes, capacity::msa_max_couplers(limits, reads));
-    identity.adapt = cuda_msa_adapt(u32::try_from(reads).unwrap_or(128));
-    identity
-}
-
-/// Backend identity for `quip-cuda-gibbs` at its device-memory node and
-/// coupler limits ([`capacity::advertised_nodes`],
-/// [`capacity::advertised_couplers`]), the node limit optionally reduced by
-/// `--max-nodes`. Each model also passes admission on its own footprint.
-#[must_use]
-pub fn cuda_gibbs_identity(max_nodes: usize, max_edges: usize) -> BackendIdentity {
-    BackendIdentity {
-        backend: Backend::Cuda,
-        algorithm: KernelKind::Gibbs.algorithm(),
-        max_nodes: identity_limit(max_nodes),
-        max_edges: identity_limit(max_edges),
-        features: FEATURES,
-        adapt: CUDA_ADAPT,
-        // The int8 bound is per coefficient at the model's own scale, which no
-        // binary-wide field limit expresses: the binary refuses per job.
-        limits: ModelLimits {
-            max_degree: Some(0),
-            max_local_field_milli: None,
-            exact_resolution_milli: Some(1),
-        },
-    }
-}
-
-/// CUDA sampler backend: one GPU device plus an NVML utilization governor.
-#[derive(Debug)]
-pub struct CudaSampler {
-    device: CudaDevice,
-    gov: UtilGovernor,
-    kernel: KernelKind,
-    stall: streaming::StallConfig,
-    screen: Mutex<screen_policy::Selector>,
-}
-
-impl CudaSampler {
-    /// Bind an open device and its NVML governor into a sampler for `kernel`.
-    #[must_use]
-    pub fn new(
-        device: CudaDevice,
-        gov: UtilGovernor,
-        kernel: KernelKind,
-        stall: streaming::StallConfig,
-    ) -> Self {
-        Self {
-            device,
-            gov,
-            kernel,
-            stall,
-            screen: Mutex::new(screen_policy::Selector::default()),
-        }
-    }
 }
 
 impl Sampler for CudaSampler {
