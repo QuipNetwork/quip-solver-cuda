@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::{key, Edge, GraphError, Model, Motifs, OtsukaGraph, Weights};
+use super::graph::{key, Edge, GraphError, Model, Motifs, OtsukaGraph, Weights};
 
 use crate::capacity::{
     cluster_footprint, ClusterShape, DeviceLimits, Footprint, CLUSTER_DYNAMIC_PADDING,
@@ -148,14 +148,6 @@ impl PreparedGraph {
     ///
     /// # Errors
     /// The same as [`Self::new`].
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the weak-coupling scale is applied where the rows are built"
-    )]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a weak coupling is below 500 milli and the scale is at most 8, well inside i32"
-    )]
     pub fn with_weak_scale(
         model: &Model<'_>,
         motifs: &Motifs<'_>,
@@ -165,116 +157,22 @@ impl PreparedGraph {
         weak_scale: f64,
     ) -> Result<Self, PrepareError> {
         let original = OtsukaGraph::new(model, motifs, weights)?;
-        let n = original.n;
-        if n > MAX_PACKED_NODES {
-            return Err(PrepareError::IndexOverflow { array: "nodes" });
-        }
-        if anneals == 0 {
-            return Err(PrepareError::EmptyLaunch);
-        }
+        admit_launch(original.n, anneals)?;
         check_residual_sum(original.weak_edges.iter().map(|edge| edge.2))?;
         let (color_off, device_to_original, original_to_device) = coloring(&original);
-        // The anneal sees the weak couplings scaled; reported energies stay exact.
-        let scaled = |j: i32| {
-            if j.abs() < 500 {
-                (f64::from(j) * weak_scale).round() as i32
-            } else {
-                j
-            }
-        };
-        let scaled_edges: Vec<Edge> = original
-            .edges
-            .iter()
-            .map(|&(u, v, j)| (u, v, scaled(j)))
-            .collect();
-        let all_rows = rows(n, &scaled_edges, &original_to_device);
-        // Keep original edge order for the residual ELL, as prep.py does.
-        let residual: HashMap<_, _> = original
-            .weak_edges
-            .iter()
-            .map(|&(u, v, j)| (key(u, v), j))
-            .collect();
-        let weak_edges: Vec<_> = original
-            .edges
-            .iter()
-            .map(|&(u, v, jm)| {
-                let r = residual.get(&key(u, v)).copied().unwrap_or(0);
-                (u, v, if jm.abs() < 500 { scaled(r) } else { r })
-            })
-            .collect();
-        // A weak scale above 1 raises the residual sum the kernel accumulates.
-        check_residual_sum(weak_edges.iter().map(|edge| edge.2))?;
-        let weak_rows = rows(n, &weak_edges, &original_to_device);
-        let shape = ClusterShape {
-            nodes: n,
-            tiles: original.tiles.len(),
-            links: original.pairs.len(),
-            weak_width: weak_rows.iter().map(Vec::len).max().unwrap_or(0),
-            all_width: all_rows.iter().map(Vec::len).max().unwrap_or(0),
-            colors: color_off.len() - 1,
-        };
-        check_widths(shape)?;
-        let dynamic_shared_bytes = n * CLUSTER_SHARED_BYTES_PER_NODE + CLUSTER_DYNAMIC_PADDING;
-        let requested = dynamic_shared_bytes + CLUSTER_STATIC_SHARED_BYTES;
-        if requested > limits.shared_bytes_per_block_optin {
-            return Err(PrepareError::SharedMemory {
-                requested,
-                budget: limits.shared_bytes_per_block_optin,
-            });
-        }
+        let (all_rows, weak_rows) = scaled_rows(&original, &original_to_device, weak_scale)?;
+        let shape = layout_shape(&original, &color_off, &weak_rows, &all_rows);
         let footprint = cluster_footprint(shape, anneals);
-        if footprint.total() > limits.usable_bytes() {
-            return Err(PrepareError::DeviceMemory {
-                requested: footprint.total(),
-                budget: limits.usable_bytes(),
-            });
-        }
-        let (weak_deg, weak_ell) = ell(&weak_rows, shape.weak_width)?;
-        let (all_deg, all_ell) = ell(&all_rows, shape.all_width)?;
-        let id = |u: usize| int_index(original_to_device[u], "motif node");
-        let tiles = original
-            .tiles
-            .iter()
-            .flat_map(|tile| tile.nodes)
-            .map(id)
-            .collect::<Result<_, _>>()?;
-        let gauges = original.tiles.iter().flat_map(|tile| tile.gauge).collect();
-        let pairs = original
-            .pairs
-            .iter()
-            .flat_map(|&(u, v)| [u, v])
-            .map(id)
-            .collect::<Result<_, _>>()?;
-        let header = [
-            shape.nodes,
-            shape.tiles,
-            shape.links,
-            shape.weak_width,
-            shape.all_width,
-            shape.colors,
-        ]
-        .map(|value| int_index(value, "header"))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-        let layout = DeviceLayout {
-            header: [
-                header[0], header[1], header[2], header[3], header[4], header[5],
-            ],
-            tiles,
-            gauges,
-            pairs,
-            weak_deg,
-            weak_ell,
-            all_deg,
-            all_ell,
-            color_off: color_off
-                .into_iter()
-                .map(|off| int_index(off, "color offsets"))
-                .collect::<Result<_, _>>()?,
-            h: vec![0; n],
-            tile_w: vec![weights.tile_milli; shape.tiles],
-            link_w: vec![weights.pair_milli; shape.links],
-        };
+        let dynamic_shared_bytes = admit_capacity(shape, limits, footprint)?;
+        let layout = pack_layout(
+            &original,
+            weights,
+            shape,
+            &color_off,
+            &original_to_device,
+            &weak_rows,
+            &all_rows,
+        )?;
         Ok(Self {
             original,
             layout,
@@ -458,6 +356,164 @@ impl PreparedGraph {
         let strong = self.original.strong_energy(spins);
         Ok((strong - link, link, self.original.energy(spins) - strong))
     }
+}
+
+fn admit_launch(n: usize, anneals: usize) -> Result<(), PrepareError> {
+    if n > MAX_PACKED_NODES {
+        return Err(PrepareError::IndexOverflow { array: "nodes" });
+    }
+    if anneals == 0 {
+        return Err(PrepareError::EmptyLaunch);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a weak coupling is below 500 milli and the scale is at most 8, well inside i32"
+)]
+fn scale_weak(j: i32, weak_scale: f64) -> i32 {
+    if j.abs() < 500 {
+        (f64::from(j) * weak_scale).round() as i32
+    } else {
+        j
+    }
+}
+
+type ScaledRows = (Vec<Vec<(usize, i32)>>, Vec<Vec<(usize, i32)>>);
+
+fn scaled_rows(
+    original: &OtsukaGraph,
+    original_to_device: &[usize],
+    weak_scale: f64,
+) -> Result<ScaledRows, PrepareError> {
+    let n = original.n;
+    // The anneal sees the weak couplings scaled; reported energies stay exact.
+    let scaled_edges: Vec<Edge> = original
+        .edges
+        .iter()
+        .map(|&(u, v, j)| (u, v, scale_weak(j, weak_scale)))
+        .collect();
+    let all_rows = rows(n, &scaled_edges, original_to_device);
+    // Keep original edge order for the residual ELL, as prep.py does.
+    let residual: HashMap<_, _> = original
+        .weak_edges
+        .iter()
+        .map(|&(u, v, j)| (key(u, v), j))
+        .collect();
+    let weak_edges: Vec<_> = original
+        .edges
+        .iter()
+        .map(|&(u, v, jm)| {
+            let r = residual.get(&key(u, v)).copied().unwrap_or(0);
+            let j = if jm.abs() < 500 {
+                scale_weak(r, weak_scale)
+            } else {
+                r
+            };
+            (u, v, j)
+        })
+        .collect();
+    // A weak scale above 1 raises the residual sum the kernel accumulates.
+    check_residual_sum(weak_edges.iter().map(|edge| edge.2))?;
+    Ok((all_rows, rows(n, &weak_edges, original_to_device)))
+}
+
+fn layout_shape(
+    original: &OtsukaGraph,
+    color_off: &[usize],
+    weak_rows: &[Vec<(usize, i32)>],
+    all_rows: &[Vec<(usize, i32)>],
+) -> ClusterShape {
+    ClusterShape {
+        nodes: original.n,
+        tiles: original.tiles.len(),
+        links: original.pairs.len(),
+        weak_width: weak_rows.iter().map(Vec::len).max().unwrap_or(0),
+        all_width: all_rows.iter().map(Vec::len).max().unwrap_or(0),
+        colors: color_off.len() - 1,
+    }
+}
+
+fn admit_capacity(
+    shape: ClusterShape,
+    limits: &DeviceLimits,
+    footprint: Footprint,
+) -> Result<usize, PrepareError> {
+    check_widths(shape)?;
+    let dynamic_shared_bytes =
+        shape.nodes * CLUSTER_SHARED_BYTES_PER_NODE + CLUSTER_DYNAMIC_PADDING;
+    let requested = dynamic_shared_bytes + CLUSTER_STATIC_SHARED_BYTES;
+    if requested > limits.shared_bytes_per_block_optin {
+        return Err(PrepareError::SharedMemory {
+            requested,
+            budget: limits.shared_bytes_per_block_optin,
+        });
+    }
+    if footprint.total() > limits.usable_bytes() {
+        return Err(PrepareError::DeviceMemory {
+            requested: footprint.total(),
+            budget: limits.usable_bytes(),
+        });
+    }
+    Ok(dynamic_shared_bytes)
+}
+
+fn pack_layout(
+    original: &OtsukaGraph,
+    weights: Weights,
+    shape: ClusterShape,
+    color_off: &[usize],
+    original_to_device: &[usize],
+    weak_rows: &[Vec<(usize, i32)>],
+    all_rows: &[Vec<(usize, i32)>],
+) -> Result<DeviceLayout, PrepareError> {
+    let (weak_deg, weak_ell) = ell(weak_rows, shape.weak_width)?;
+    let (all_deg, all_ell) = ell(all_rows, shape.all_width)?;
+    let id = |u: usize| int_index(original_to_device[u], "motif node");
+    let tiles = original
+        .tiles
+        .iter()
+        .flat_map(|tile| tile.nodes)
+        .map(id)
+        .collect::<Result<_, _>>()?;
+    let gauges = original.tiles.iter().flat_map(|tile| tile.gauge).collect();
+    let pairs = original
+        .pairs
+        .iter()
+        .flat_map(|&(u, v)| [u, v])
+        .map(id)
+        .collect::<Result<_, _>>()?;
+    let header = [
+        shape.nodes,
+        shape.tiles,
+        shape.links,
+        shape.weak_width,
+        shape.all_width,
+        shape.colors,
+    ]
+    .map(|value| int_index(value, "header"))
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    Ok(DeviceLayout {
+        header: [
+            header[0], header[1], header[2], header[3], header[4], header[5],
+        ],
+        tiles,
+        gauges,
+        pairs,
+        weak_deg,
+        weak_ell,
+        all_deg,
+        all_ell,
+        color_off: color_off
+            .iter()
+            .map(|off| int_index(*off, "color offsets"))
+            .collect::<Result<_, _>>()?,
+        h: vec![0; original.n],
+        tile_w: vec![weights.tile_milli; shape.tiles],
+        link_w: vec![weights.pair_milli; shape.links],
+    })
 }
 
 fn int_index(value: usize, array: &'static str) -> Result<i32, PrepareError> {

@@ -4,7 +4,8 @@
 //! The policy is deterministic and ignores the session seed and sweep count.
 //! Cold reads are identical copies of the exact baseline orientation.
 
-use super::{orient, FlowProblem, LoopError, Outcome};
+use super::model::{FlowProblem, LoopError};
+use super::task::{orient, Outcome};
 use quip_solver_core::families::{Declaration, FamilyClaim, FamilyContext};
 use quip_solver_core::ising_generators::flow::FLOW_V1;
 use quip_solver_core::ising_generators::polariton::POLARITON_V1;

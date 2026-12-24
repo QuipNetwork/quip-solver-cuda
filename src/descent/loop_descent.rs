@@ -307,6 +307,65 @@ impl Walk<'_> {
 /// [`DescentError::Length`] or [`DescentError::Value`] when a read does not
 /// fit the model, and [`DescentError::Cancelled`] when the token abandons
 /// the watermark. The token is checked before each sweep.
+fn check_read(spins: &[i8], nodes: usize) -> Result<(), DescentError> {
+    if spins.len() != nodes {
+        return Err(DescentError::Length);
+    }
+    if let Some(node) = spins.iter().position(|&x| x != 1 && x != -1) {
+        return Err(DescentError::Value { node });
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the remainder is at most i, a usize"
+)]
+fn shuffle_order(order: &mut [u32], rng: &mut u64) {
+    for i in (1..order.len()).rev() {
+        let k = (xs64(rng) % (i as u64 + 1)) as usize;
+        order.swap(i, k);
+    }
+}
+
+fn accept_worm(closed: bool, cum: i64, budget: i64, len: i64) -> bool {
+    closed && (cum < 0 || (cum == 0 && budget >= len))
+}
+
+fn sweep_read(
+    walk: &mut Walk<'_>,
+    order: &mut [u32],
+    rng: &mut u64,
+    budget: &mut i64,
+    accepted: &mut u64,
+) -> bool {
+    let mut improved = false;
+    shuffle_order(order, rng);
+    for &start in order.iter() {
+        let (closed, cum) = walk.worm(start as usize, rng);
+        let len = i64::try_from(walk.path.len()).unwrap_or(i64::MAX);
+        if accept_worm(closed, cum, *budget, len) {
+            *accepted += 1;
+            if cum < 0 {
+                improved = true;
+            } else {
+                *budget -= len;
+            }
+        } else {
+            walk.undo();
+        }
+    }
+    improved
+}
+
+/// Run the worm descent on each read in place, one random stream across the
+/// reads, and return the number of kept worms (greedy.c:102-228).
+///
+/// # Errors
+///
+/// [`DescentError::Length`] or [`DescentError::Value`] when a read does not
+/// fit the model, and [`DescentError::Cancelled`] when the token abandons
+/// the watermark. The token is checked before each sweep.
 pub fn loop_descent(
     ising: &Ising,
     tiles: &IceTiles,
@@ -320,12 +379,7 @@ pub fn loop_descent(
     let mut accepted = 0;
     let mut order: Vec<u32> = Vec::with_capacity(tiles.tiled.len());
     for spins in reads.iter_mut() {
-        if spins.len() != nodes {
-            return Err(DescentError::Length);
-        }
-        if let Some(node) = spins.iter().position(|&x| x != 1 && x != -1) {
-            return Err(DescentError::Value { node });
-        }
+        check_read(spins, nodes)?;
         let fields = (0..nodes).map(|i| ising.field(spins, i)).collect();
         let mut walk = Walk {
             ising,
@@ -343,35 +397,37 @@ pub fn loop_descent(
             if cancel.is_some_and(|(token, watermark)| token.is_cancelled(watermark)) {
                 return Err(DescentError::Cancelled);
             }
-            let mut improved = false;
-            for i in (1..order.len()).rev() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "the remainder is at most i, a usize"
-                )]
-                let k = (xs64(&mut rng) % (i as u64 + 1)) as usize;
-                order.swap(i, k);
-            }
-            for &start in &order {
-                let (closed, cum) = walk.worm(start as usize, &mut rng);
-                let len = i64::try_from(walk.path.len()).unwrap_or(i64::MAX);
-                if closed && (cum < 0 || (cum == 0 && budget >= len)) {
-                    accepted += 1;
-                    if cum < 0 {
-                        improved = true;
-                    } else {
-                        budget -= len;
-                    }
-                } else {
-                    walk.undo();
-                }
-            }
-            if !improved {
+            if !sweep_read(&mut walk, &mut order, &mut rng, &mut budget, &mut accepted) {
                 break;
             }
         }
     }
     Ok(accepted)
+}
+
+/// One worm pass and one natural-move pass. Returns whether any energy changed.
+///
+/// # Errors
+///
+/// [`DescentError`] when a read does not fit the model or the token abandons
+/// the watermark.
+fn nat_round(
+    greedy: &Greedy,
+    tiles: &IceTiles,
+    reads: &mut [Vec<i8>],
+    limits: LoopLimits,
+    seed: u64,
+    energies: &mut Vec<i64>,
+    cancel: Option<(&CancelToken, Option<u64>)>,
+) -> Result<bool, DescentError> {
+    loop_descent(greedy.ising(), tiles, reads, limits, seed, cancel)?;
+    for s in reads.iter_mut() {
+        greedy.descend(s, cancel)?;
+    }
+    let next: Vec<i64> = reads.iter().map(|s| greedy.ising().energy(s)).collect();
+    let changed = next != *energies;
+    *energies = next;
+    Ok(changed)
 }
 
 /// Alternate natural-move descent and worm descent until the energies of all
@@ -399,22 +455,17 @@ pub fn nat_loop(
     let mut done = 0;
     for round in 1..=rounds {
         done = round;
-        loop_descent(
-            ising,
+        if !nat_round(
+            greedy,
             tiles,
             reads,
             limits,
             seed.wrapping_add(u64::from(round)),
+            &mut energies,
             cancel,
-        )?;
-        for s in reads.iter_mut() {
-            greedy.descend(s, cancel)?;
-        }
-        let next: Vec<i64> = reads.iter().map(|s| ising.energy(s)).collect();
-        if next == energies {
+        )? {
             break;
         }
-        energies = next;
     }
     Ok(done)
 }

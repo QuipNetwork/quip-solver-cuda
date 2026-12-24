@@ -377,6 +377,57 @@ pub struct Greedy {
     inner: Vec<(u32, u32, i64)>,
 }
 
+fn single_moves(n: usize, with_singles: bool) -> Result<Vec<Vec<u32>>, MoveError> {
+    if !with_singles {
+        return Ok(Vec::new());
+    }
+    (0..n)
+        .map(|i| u32::try_from(i).map(|i| vec![i]))
+        .collect::<Result<_, _>>()
+        .map_err(|_| MoveError::Node { node: u32::MAX })
+}
+
+#[derive(Default)]
+struct MoveList {
+    mv_ptr: Vec<usize>,
+    mv_idx: Vec<u32>,
+    in_ptr: Vec<usize>,
+    inner: Vec<(u32, u32, i64)>,
+}
+
+impl MoveList {
+    fn push(
+        &mut self,
+        ising: &Ising,
+        mark: &mut [usize],
+        m: usize,
+        members: &[u32],
+    ) -> Result<(), MoveError> {
+        for &node in members {
+            let slot = mark
+                .get_mut(node as usize)
+                .ok_or(MoveError::Node { node })?;
+            if *slot == m + 1 {
+                return Err(MoveError::Repeat { node });
+            }
+            *slot = m + 1;
+        }
+        self.mv_idx.extend_from_slice(members);
+        self.mv_ptr.push(self.mv_idx.len());
+        if members.len() > 1 {
+            for &a in members {
+                for &(b, j) in ising.row(a as usize) {
+                    if a < b && mark[b as usize] == m + 1 {
+                        self.inner.push((a, b, j));
+                    }
+                }
+            }
+        }
+        self.in_ptr.push(self.inner.len());
+        Ok(())
+    }
+}
+
 impl Greedy {
     /// The move list: the single flips of every node when `with_singles` is
     /// set, then `moves` in the order given.
@@ -386,50 +437,24 @@ impl Greedy {
     /// [`MoveError::Node`] when a move names a node outside the model.
     pub fn new(ising: Ising, moves: &[Vec<u32>], with_singles: bool) -> Result<Self, MoveError> {
         let n = ising.num_nodes();
-        let mut mv_ptr = vec![0];
-        let mut mv_idx = Vec::new();
-        let mut in_ptr = vec![0];
-        let mut inner = Vec::new();
-        let singles = (0..n).map(|i| u32::try_from(i).map(|i| vec![i]));
-        let singles: Vec<Vec<u32>> = if with_singles {
-            singles
-                .collect::<Result<_, _>>()
-                .map_err(|_| MoveError::Node { node: u32::MAX })?
-        } else {
-            Vec::new()
+        let singles = single_moves(n, with_singles)?;
+        let mut built = MoveList {
+            mv_ptr: vec![0],
+            in_ptr: vec![0],
+            ..MoveList::default()
         };
         // `mark[i]` is one past the last move that holds node `i`, so a member
         // seen twice and an edge inside a move are found in O(degree).
         let mut mark = vec![0_usize; n];
         for (m, members) in singles.iter().chain(moves).enumerate() {
-            for &node in members {
-                let slot = mark
-                    .get_mut(node as usize)
-                    .ok_or(MoveError::Node { node })?;
-                if *slot == m + 1 {
-                    return Err(MoveError::Repeat { node });
-                }
-                *slot = m + 1;
-            }
-            mv_idx.extend_from_slice(members);
-            mv_ptr.push(mv_idx.len());
-            if members.len() > 1 {
-                for &a in members {
-                    for &(b, j) in ising.row(a as usize) {
-                        if a < b && mark[b as usize] == m + 1 {
-                            inner.push((a, b, j));
-                        }
-                    }
-                }
-            }
-            in_ptr.push(inner.len());
+            built.push(&ising, &mut mark, m, members)?;
         }
         Ok(Self {
             ising,
-            mv_ptr,
-            mv_idx,
-            in_ptr,
-            inner,
+            mv_ptr: built.mv_ptr,
+            mv_idx: built.mv_idx,
+            in_ptr: built.in_ptr,
+            inner: built.inner,
         })
     }
 

@@ -26,8 +26,8 @@ use quip_solver_core::{
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 use super::greedy::DescentError;
+use super::policy::{descend, Plan, PlanError, POLICY_ID};
 use super::tiles::instance_tiles;
-use super::{descend, Plan, PlanError, POLICY_ID};
 
 /// The stable id of this binary (FAM-60).
 pub const MSA_DESCENT_SOLVER_ID: &str = "quip-cuda-msa-descent/1";

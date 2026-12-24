@@ -237,25 +237,21 @@ struct Shared {
     skipped: u64,
 }
 
-/// The structural score of an instance (lower is better) and the energy of its all-up state
-/// (milli, offset excluded), which is what a screened-out salt reports.
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass builds the adjacency, finds tiles and pairs, and sums the weak fits"
-)]
+struct Adj {
+    off: Vec<u32>,
+    nb: Vec<u32>,
+    wt: Vec<i32>,
+}
+
+fn is_strong(w: i32) -> bool {
+    w == 1000 || w == -1000
+}
+
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "node, edge and tile indices of an admitted instance are far below u32::MAX"
+    reason = "node indices of an admitted instance are far below u32::MAX"
 )]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "node counts and milli sums are far below 2^52"
-)]
-pub fn score(inst: &Instance, weights: &[f64; 4]) -> (f64, i64) {
-    let n = inst.node_ids().len();
-    let edges = inst.edges();
-    let j = inst.j();
+fn adjacency(edges: &[(u32, u32)], j: &[i32], n: usize) -> Adj {
     let mut deg = vec![0u32; n + 1];
     for &(u, v) in edges {
         deg[u as usize + 1] += 1;
@@ -277,47 +273,41 @@ pub fn score(inst: &Instance, weights: &[f64; 4]) -> (f64, i64) {
         wt[pos[v] as usize] = w;
         pos[v] += 1;
     }
-    let strong = |w: i32| w == 1000 || w == -1000;
+    Adj { off, nb, wt }
+}
+
+fn strong_neighbour(adj: &Adj, a: usize, b: usize) -> bool {
+    (adj.off[a] as usize..adj.off[a + 1] as usize)
+        .any(|k| adj.nb[k] as usize == b && is_strong(adj.wt[k]))
+}
+
+fn common_strong_pair(common: &[usize], adj: &Adj) -> bool {
+    for a in 0..common.len() {
+        for b in a + 1..common.len() {
+            if strong_neighbour(adj, common[a], common[b]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct Classified {
+    partner: Vec<u32>,
+    tiled: Vec<bool>,
+    free: usize,
+    pair_tt: usize,
+}
+
+fn classify_tiles(n: usize, adj: &Adj) -> Classified {
     // A strong edge is a tile edge when its ends have two common strong neighbours that are joined by a
     // strong edge (the edge lies in a K4); every other strong edge is a dimer pair.
     let mut partner = vec![u32::MAX; n];
     let mut mark = vec![u32::MAX; n];
     let mut tiled = vec![false; n];
-    let is_strong_edge = |a: usize, b: usize| {
-        (off[a] as usize..off[a + 1] as usize).any(|k| nb[k] as usize == b && strong(wt[k]))
-    };
     for u in 0..n {
-        for k in off[u] as usize..off[u + 1] as usize {
-            if strong(wt[k]) {
-                mark[nb[k] as usize] = u as u32;
-            }
-        }
-        for k in off[u] as usize..off[u + 1] as usize {
-            let v = nb[k] as usize;
-            if !strong(wt[k]) || v < u {
-                continue;
-            }
-            let common: Vec<usize> = (off[v] as usize..off[v + 1] as usize)
-                .filter(|&k2| strong(wt[k2]) && mark[nb[k2] as usize] == u as u32)
-                .map(|k2| nb[k2] as usize)
-                .collect();
-            let mut in_tile = false;
-            'outer: for a in 0..common.len() {
-                for b in a + 1..common.len() {
-                    if is_strong_edge(common[a], common[b]) {
-                        in_tile = true;
-                        break 'outer;
-                    }
-                }
-            }
-            if in_tile {
-                tiled[u] = true;
-                tiled[v] = true;
-            } else {
-                partner[u] = v as u32;
-                partner[v] = u as u32;
-            }
-        }
+        mark_strong_neighbours(u, adj, &mut mark);
+        classify_strong_edges(u, adj, &mark, &mut tiled, &mut partner);
     }
     let free = (0..n)
         .filter(|&u| !tiled[u] && partner[u] == u32::MAX)
@@ -330,128 +320,292 @@ pub fn score(inst: &Instance, weights: &[f64; 4]) -> (f64, i64) {
                 && tiled[partner[u] as usize]
         })
         .count();
-    // First-order fit of the weak couplings to the strong structure:
-    // f_mean = sum over tiles of the mean weak energy inside the tile over its six ice states;
-    // m2 = the same for weak couplings between two tiles that share a variable. Pair partners are one variable.
-    let (mut f_mean, mut m2) = (0.0f64, 0.0f64);
-    {
-        let strong_j = |a: usize, b: usize| -> i32 {
-            for k in off[a] as usize..off[a + 1] as usize {
-                if nb[k] as usize == b && strong(wt[k]) {
-                    return wt[k];
-                }
-            }
-            0
-        };
-        let rep = |u: usize| {
-            if partner[u] != u32::MAX && (partner[u] as usize) < u {
-                partner[u] as usize
-            } else {
-                u
-            }
-        };
-        let mut ice_tiles: Vec<([usize; 4], [f64; 4])> = Vec::with_capacity(n / 2);
-        let mut sn: Vec<usize> = Vec::with_capacity(16);
-        for u in 0..n {
-            if !tiled[u] {
+    Classified {
+        partner,
+        tiled,
+        free,
+        pair_tt,
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "node indices of an admitted instance are far below u32::MAX"
+)]
+fn mark_strong_neighbours(u: usize, adj: &Adj, mark: &mut [u32]) {
+    for k in adj.off[u] as usize..adj.off[u + 1] as usize {
+        if is_strong(adj.wt[k]) {
+            mark[adj.nb[k] as usize] = u as u32;
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "node indices of an admitted instance are far below u32::MAX"
+)]
+fn classify_strong_edges(
+    u: usize,
+    adj: &Adj,
+    mark: &[u32],
+    tiled: &mut [bool],
+    partner: &mut [u32],
+) {
+    for k in adj.off[u] as usize..adj.off[u + 1] as usize {
+        let v = adj.nb[k] as usize;
+        if !is_strong(adj.wt[k]) || v < u {
+            continue;
+        }
+        let common: Vec<usize> = (adj.off[v] as usize..adj.off[v + 1] as usize)
+            .filter(|&k2| is_strong(adj.wt[k2]) && mark[adj.nb[k2] as usize] == u as u32)
+            .map(|k2| adj.nb[k2] as usize)
+            .collect();
+        if common_strong_pair(&common, adj) {
+            tiled[u] = true;
+            tiled[v] = true;
+        } else {
+            partner[u] = v as u32;
+            partner[v] = u as u32;
+        }
+    }
+}
+
+fn strong_coupling(adj: &Adj, a: usize, b: usize) -> i32 {
+    for k in adj.off[a] as usize..adj.off[a + 1] as usize {
+        if adj.nb[k] as usize == b && is_strong(adj.wt[k]) {
+            return adj.wt[k];
+        }
+    }
+    0
+}
+
+fn representative(partner: &[u32], u: usize) -> usize {
+    if partner[u] != u32::MAX && (partner[u] as usize) < u {
+        partner[u] as usize
+    } else {
+        u
+    }
+}
+
+fn ice_tiles(n: usize, adj: &Adj, class: &Classified) -> Vec<([usize; 4], [f64; 4])> {
+    let mut ice_tiles = Vec::with_capacity(n / 2);
+    let mut sn: Vec<usize> = Vec::with_capacity(16);
+    for u in 0..n {
+        if !class.tiled[u] {
+            continue;
+        }
+        sn.clear();
+        sn.extend(
+            (adj.off[u] as usize..adj.off[u + 1] as usize)
+                .filter(|&k| is_strong(adj.wt[k]) && adj.nb[k] as usize > u)
+                .map(|k| adj.nb[k] as usize),
+        );
+        push_ice_tiles(u, &sn, adj, &class.partner, &mut ice_tiles);
+    }
+    ice_tiles
+}
+
+fn push_ice_tiles(
+    u: usize,
+    sn: &[usize],
+    adj: &Adj,
+    partner: &[u32],
+    ice_tiles: &mut Vec<([usize; 4], [f64; 4])>,
+) {
+    for a in 0..sn.len() {
+        for b in a + 1..sn.len() {
+            if strong_coupling(adj, sn[a], sn[b]) == 0 {
                 continue;
             }
-            sn.clear();
-            sn.extend(
-                (off[u] as usize..off[u + 1] as usize)
-                    .filter(|&k| strong(wt[k]) && nb[k] as usize > u)
-                    .map(|k| nb[k] as usize),
-            );
-            for a in 0..sn.len() {
-                for b in a + 1..sn.len() {
-                    if strong_j(sn[a], sn[b]) == 0 {
-                        continue;
-                    }
-                    for c in b + 1..sn.len() {
-                        if strong_j(sn[a], sn[c]) != 0 && strong_j(sn[b], sn[c]) != 0 {
-                            let g = |k: usize| if strong_j(u, k) > 0 { 1.0 } else { -1.0 };
-                            ice_tiles.push((
-                                [rep(u), rep(sn[a]), rep(sn[b]), rep(sn[c])],
-                                [1.0, g(sn[a]), g(sn[b]), g(sn[c])],
-                            ));
+            for c in b + 1..sn.len() {
+                if strong_coupling(adj, sn[a], sn[c]) != 0
+                    && strong_coupling(adj, sn[b], sn[c]) != 0
+                {
+                    let gauge = |k: usize| {
+                        if strong_coupling(adj, u, k) > 0 {
+                            1.0
+                        } else {
+                            -1.0
                         }
-                    }
-                }
-            }
-        }
-        let mut wl: Vec<(u64, i32)> = Vec::with_capacity(edges.len());
-        for (&(u, v), &w) in edges.iter().zip(j) {
-            if strong(w) {
-                continue;
-            }
-            let (a, b) = (rep(u as usize), rep(v as usize));
-            if a != b {
-                wl.push(((a.min(b) * n + a.max(b)) as u64, w));
-            }
-        }
-        wl.sort_unstable_by_key(|e| e.0);
-        let mut keys: Vec<u64> = Vec::with_capacity(wl.len());
-        let mut vals: Vec<i32> = Vec::with_capacity(wl.len());
-        for (k, w) in wl {
-            if keys.last() == Some(&k) {
-                if let Some(last) = vals.last_mut() {
-                    *last += w;
-                }
-            } else {
-                keys.push(k);
-                vals.push(w);
-            }
-        }
-        let wget = |a: usize, b: usize| -> f64 {
-            if a == b {
-                return 0.0;
-            }
-            keys.binary_search(&((a.min(b) * n + a.max(b)) as u64))
-                .map_or(0.0, |i| f64::from(vals[i]))
-        };
-        let mut cnt = vec![0u8; n];
-        let mut memb = vec![[(0u32, 0u8); 4]; n];
-        for (t, (r, g)) in ice_tiles.iter().enumerate() {
-            for a in 0..4 {
-                let c = cnt[r[a]] as usize;
-                if c < 4 {
-                    memb[r[a]][c] = (t as u32, a as u8);
-                    cnt[r[a]] += 1;
-                }
-                for c2 in a + 1..4 {
-                    f_mean -= wget(r[a], r[c2]) * g[a] * g[c2] / 3.0;
-                }
-            }
-        }
-        for w in 0..n {
-            let c = cnt[w] as usize;
-            for i1 in 0..c {
-                for i2 in i1 + 1..c {
-                    let (t1, a1) = memb[w][i1];
-                    let (t2, a2) = memb[w][i2];
-                    if t1 == t2 {
-                        continue;
-                    }
-                    let (r1, g1) = &ice_tiles[t1 as usize];
-                    let (r2, g2) = &ice_tiles[t2 as usize];
-                    let gw = g1[a1 as usize] * g2[a2 as usize];
-                    for i in 0..4 {
-                        if i == a1 as usize {
-                            continue;
-                        }
-                        for jx in 0..4 {
-                            if jx == a2 as usize {
-                                continue;
-                            }
-                            m2 += wget(r1[i], r2[jx]) * g1[i] * gw * g2[jx] / 9.0;
-                        }
-                    }
+                    };
+                    ice_tiles.push((
+                        [
+                            representative(partner, u),
+                            representative(partner, sn[a]),
+                            representative(partner, sn[b]),
+                            representative(partner, sn[c]),
+                        ],
+                        [1.0, gauge(sn[a]), gauge(sn[b]), gauge(sn[c])],
+                    ));
                 }
             }
         }
     }
-    let s = weights[0] * free as f64
-        + weights[1] * pair_tt as f64
+}
+
+fn weak_table(n: usize, edges: &[(u32, u32)], j: &[i32], partner: &[u32]) -> (Vec<u64>, Vec<i32>) {
+    let mut wl: Vec<(u64, i32)> = Vec::with_capacity(edges.len());
+    for (&(u, v), &w) in edges.iter().zip(j) {
+        if is_strong(w) {
+            continue;
+        }
+        let (a, b) = (
+            representative(partner, u as usize),
+            representative(partner, v as usize),
+        );
+        if a != b {
+            wl.push(((a.min(b) * n + a.max(b)) as u64, w));
+        }
+    }
+    wl.sort_unstable_by_key(|e| e.0);
+    let mut keys: Vec<u64> = Vec::with_capacity(wl.len());
+    let mut vals: Vec<i32> = Vec::with_capacity(wl.len());
+    for (k, w) in wl {
+        if keys.last() == Some(&k) {
+            if let Some(last) = vals.last_mut() {
+                *last += w;
+            }
+        } else {
+            keys.push(k);
+            vals.push(w);
+        }
+    }
+    (keys, vals)
+}
+
+fn weak_coupling(keys: &[u64], vals: &[i32], n: usize, a: usize, b: usize) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    keys.binary_search(&((a.min(b) * n + a.max(b)) as u64))
+        .map_or(0.0, |i| f64::from(vals[i]))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "node indices of an admitted instance are far below u32::MAX"
+)]
+fn tile_mean(
+    ice_tiles: &[([usize; 4], [f64; 4])],
+    keys: &[u64],
+    vals: &[i32],
+    n: usize,
+    cnt: &mut [u8],
+    memb: &mut [[(u32, u8); 4]],
+) -> f64 {
+    let mut f_mean = 0.0;
+    for (t, (r, g)) in ice_tiles.iter().enumerate() {
+        for a in 0..4 {
+            let c = cnt[r[a]] as usize;
+            if c < 4 {
+                memb[r[a]][c] = (t as u32, a as u8);
+                cnt[r[a]] += 1;
+            }
+            for c2 in a + 1..4 {
+                f_mean -= weak_coupling(keys, vals, n, r[a], r[c2]) * g[a] * g[c2] / 3.0;
+            }
+        }
+    }
+    f_mean
+}
+
+fn shared_variable_term(
+    ice_tiles: &[([usize; 4], [f64; 4])],
+    keys: &[u64],
+    vals: &[i32],
+    n: usize,
+    w: usize,
+    cnt: &[u8],
+    memb: &[[(u32, u8); 4]],
+) -> f64 {
+    let mut m2 = 0.0;
+    let c = cnt[w] as usize;
+    for i1 in 0..c {
+        for i2 in i1 + 1..c {
+            let (t1, a1) = memb[w][i1];
+            let (t2, a2) = memb[w][i2];
+            if t1 == t2 {
+                continue;
+            }
+            m2 += pair_tiles(
+                &ice_tiles[t1 as usize],
+                &ice_tiles[t2 as usize],
+                a1,
+                a2,
+                keys,
+                vals,
+                n,
+            );
+        }
+    }
+    m2
+}
+
+fn pair_tiles(
+    first: &([usize; 4], [f64; 4]),
+    second: &([usize; 4], [f64; 4]),
+    a1: u8,
+    a2: u8,
+    keys: &[u64],
+    vals: &[i32],
+    n: usize,
+) -> f64 {
+    let (r1, g1) = first;
+    let (r2, g2) = second;
+    let gw = g1[a1 as usize] * g2[a2 as usize];
+    let mut m2 = 0.0;
+    for i in 0..4 {
+        if i == a1 as usize {
+            continue;
+        }
+        for jx in 0..4 {
+            if jx == a2 as usize {
+                continue;
+            }
+            m2 += weak_coupling(keys, vals, n, r1[i], r2[jx]) * g1[i] * gw * g2[jx] / 9.0;
+        }
+    }
+    m2
+}
+
+fn weak_contributions(
+    n: usize,
+    edges: &[(u32, u32)],
+    j: &[i32],
+    adj: &Adj,
+    class: &Classified,
+) -> (f64, f64) {
+    // First-order fit of the weak couplings to the strong structure:
+    // f_mean = sum over tiles of the mean weak energy inside the tile over its six ice states;
+    // m2 = the same for weak couplings between two tiles that share a variable. Pair partners are one variable.
+    let ice = ice_tiles(n, adj, class);
+    let (keys, vals) = weak_table(n, edges, j, &class.partner);
+    let mut cnt = vec![0u8; n];
+    let mut memb = vec![[(0u32, 0u8); 4]; n];
+    let f_mean = tile_mean(&ice, &keys, &vals, n, &mut cnt, &mut memb);
+    let mut m2 = 0.0;
+    for w in 0..n {
+        m2 += shared_variable_term(&ice, &keys, &vals, n, w, &cnt, &memb);
+    }
+    (f_mean, m2)
+}
+
+/// The structural score of an instance (lower is better) and the energy of its all-up state
+/// (milli, offset excluded), which is what a screened-out salt reports.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "node counts and milli sums are far below 2^52"
+)]
+pub fn score(inst: &Instance, weights: &[f64; 4]) -> (f64, i64) {
+    let n = inst.node_ids().len();
+    let edges = inst.edges();
+    let j = inst.j();
+    let adj = adjacency(edges, j, n);
+    let class = classify_tiles(n, &adj);
+    let (f_mean, m2) = weak_contributions(n, edges, j, &adj, &class);
+    let s = weights[0] * class.free as f64
+        + weights[1] * class.pair_tt as f64
         + weights[2] * f_mean / 1000.0
         + weights[3] * m2 / 1000.0;
     // Every spin +1: the fields and the couplings each count once.

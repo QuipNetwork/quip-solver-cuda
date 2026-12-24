@@ -2,6 +2,8 @@
 
 use super::device::{ClusterDevice, ClusterDeviceError, ClusterKernel, ClusterRun};
 use super::{PrepareError, PreparedGraph, Weights, MAX_PACKED_NODES};
+
+pub use super::work::ClusterWork;
 use crate::capacity::{
     cluster_footprint, ClusterShape, DeviceLimits, CLUSTER_DYNAMIC_PADDING,
     CLUSTER_SHARED_BYTES_PER_NODE, CLUSTER_STATIC_SHARED_BYTES,
@@ -64,16 +66,6 @@ pub fn cuda_otsuka_identity(limits: &DeviceLimits, max_nodes: usize) -> BackendI
     id.algorithm = Algorithm::Otsuka;
     id.limits.max_degree = Some(u32::try_from(MAX_DEGREE).unwrap_or(u32::MAX));
     id
-}
-
-/// Host schedule shared by real and fake launch drivers.
-#[doc(hidden)]
-pub struct ClusterWork {
-    /// Independent reads, in request order.
-    pub reads: usize,
-    pub(crate) seed: u64,
-    pub(crate) betas: Vec<f32>,
-    pub(crate) sweeps_per_beta: usize,
 }
 
 impl ClusterWork {

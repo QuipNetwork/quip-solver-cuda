@@ -5,7 +5,7 @@ use quip_solver_core::ising_generators::instance::Instance;
 use quip_solver_core::{CancelToken, IsingGraph};
 
 use super::greedy::Ising;
-use super::milli;
+use super::milli::milli;
 
 /// The metadata section that lists the tiles, in every ice family.
 pub const TILES_SECTION: u16 = 1;
@@ -107,6 +107,142 @@ impl std::fmt::Display for RecoverStop {
     }
 }
 
+struct Seek<'a> {
+    ising: &'a Ising,
+    budget: usize,
+}
+
+impl Seek<'_> {
+    fn coupling(&mut self, u: u32, v: u32) -> Result<Option<i64>, RecoverStop> {
+        self.budget = self.budget.checked_sub(1).ok_or(RecoverStop::Budget)?;
+        Ok(self.ising.coupling(u, v))
+    }
+}
+
+fn fits(coupling: Option<i64>, magnitude: i64, gauge: i64) -> bool {
+    coupling.is_some_and(|j| j.abs() == magnitude && j.signum() == gauge)
+}
+
+fn record_tile(slots: &mut [u8], tiles: &mut Vec<[u32; 4]>, tile: [u32; 4]) -> bool {
+    for &u in &tile {
+        slots[u as usize] += 1;
+    }
+    tiles.push(tile);
+    slots[tile[0] as usize] >= 2 || slots[tile[1] as usize] >= 2 || slots[tile[2] as usize] >= 2
+}
+
+struct Fourth<'a> {
+    tail: &'a [(u32, i64)],
+    a32: u32,
+    b: u32,
+    c: u32,
+    magnitude: i64,
+    gb: i64,
+    gc: i64,
+}
+
+fn scan_fourth(
+    seek: &mut Seek<'_>,
+    slots: &mut [u8],
+    tiles: &mut Vec<[u32; 4]>,
+    spec: &Fourth<'_>,
+) -> Result<bool, RecoverStop> {
+    for &(d, jad) in spec.tail {
+        if jad.abs() != spec.magnitude || slots[d as usize] >= 2 {
+            continue;
+        }
+        let gd = jad.signum();
+        if !fits(seek.coupling(spec.b, d)?, spec.magnitude, spec.gb * gd)
+            || !fits(seek.coupling(spec.c, d)?, spec.magnitude, spec.gc * gd)
+        {
+            continue;
+        }
+        if record_tile(slots, tiles, [spec.a32, spec.b, spec.c, d]) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct Third<'a> {
+    row: &'a [(u32, i64)],
+    ib: usize,
+    a32: u32,
+    b: u32,
+    magnitude: i64,
+    gb: i64,
+}
+
+fn scan_third(
+    seek: &mut Seek<'_>,
+    slots: &mut [u8],
+    tiles: &mut Vec<[u32; 4]>,
+    spec: &Third<'_>,
+) -> Result<(), RecoverStop> {
+    for (ic, &(c, jac)) in spec.row.iter().enumerate().skip(spec.ib + 1) {
+        if slots[spec.a32 as usize] >= 2 || slots[spec.b as usize] >= 2 {
+            break;
+        }
+        if jac.abs() != spec.magnitude || slots[c as usize] >= 2 {
+            continue;
+        }
+        // Gauge with g_a = +1: g_b and g_c follow from the a-row.
+        let gc = jac.signum();
+        match seek.coupling(spec.b, c)? {
+            Some(jbc) if jbc.abs() == spec.magnitude && jbc.signum() == spec.gb * gc => {}
+            _ => continue,
+        }
+        scan_fourth(
+            seek,
+            slots,
+            tiles,
+            &Fourth {
+                tail: &spec.row[ic + 1..],
+                a32: spec.a32,
+                b: spec.b,
+                c,
+                magnitude: spec.magnitude,
+                gb: spec.gb,
+                gc,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn scan_row(
+    seek: &mut Seek<'_>,
+    slots: &mut [u8],
+    tiles: &mut Vec<[u32; 4]>,
+    a: usize,
+) -> Result<(), RecoverStop> {
+    let row = seek.ising.row(a);
+    let row = &row[row.partition_point(|&(v, _)| (v as usize) <= a)..];
+    let a32 = u32::try_from(a).map_err(|_| RecoverStop::Budget)?;
+    for (ib, &(b, jab)) in row.iter().enumerate() {
+        if slots[a] >= 2 {
+            break;
+        }
+        if jab == 0 || slots[b as usize] >= 2 {
+            continue;
+        }
+        scan_third(
+            seek,
+            slots,
+            tiles,
+            &Third {
+                row,
+                ib,
+                a32,
+                b,
+                magnitude: jab.abs(),
+                gb: jab.signum(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Recover the tiles of a plain job from its couplings.
 ///
 /// A tile is a K4 clique whose six couplings share one nonzero magnitude and
@@ -131,10 +267,9 @@ pub fn recover_tiles(
         return Err(RecoverStop::Degree { max });
     }
     let edges: usize = (0..n).map(|u| ising.row(u).len()).sum::<usize>() / 2;
-    let mut budget = edges.saturating_mul(RECOVER_LOOKUPS_PER_EDGE).max(1);
-    let mut lookup = |u: u32, v: u32| {
-        budget = budget.checked_sub(1).ok_or(RecoverStop::Budget)?;
-        Ok(ising.coupling(u, v))
+    let mut seek = Seek {
+        ising,
+        budget: edges.saturating_mul(RECOVER_LOOKUPS_PER_EDGE).max(1),
     };
     let mut slots = vec![0_u8; n];
     let mut tiles = Vec::new();
@@ -142,53 +277,7 @@ pub fn recover_tiles(
         if cancel.is_some_and(|(token, watermark)| token.is_cancelled(watermark)) {
             return Err(RecoverStop::Cancelled);
         }
-        let row = ising.row(a);
-        let ra = &row[row.partition_point(|&(v, _)| (v as usize) <= a)..];
-        let a32 = u32::try_from(a).map_err(|_| RecoverStop::Budget)?;
-        for (ib, &(b, jab)) in ra.iter().enumerate() {
-            if slots[a] >= 2 {
-                break;
-            }
-            if jab == 0 || slots[b as usize] >= 2 {
-                continue;
-            }
-            let mag = jab.abs();
-            let gb = jab.signum();
-            for (ic, &(c, jac)) in ra.iter().enumerate().skip(ib + 1) {
-                if slots[a] >= 2 || slots[b as usize] >= 2 {
-                    break;
-                }
-                if jac.abs() != mag || slots[c as usize] >= 2 {
-                    continue;
-                }
-                // Gauge with g_a = +1: g_b and g_c follow from the a-row.
-                let gc = jac.signum();
-                match lookup(b, c)? {
-                    Some(jbc) if jbc.abs() == mag && jbc.signum() == gb * gc => {}
-                    _ => continue,
-                }
-                for &(d, jad) in &ra[ic + 1..] {
-                    if jad.abs() != mag || slots[d as usize] >= 2 {
-                        continue;
-                    }
-                    let gd = jad.signum();
-                    let fits = |j: Option<i64>, g: i64| {
-                        j.is_some_and(|j| j.abs() == mag && j.signum() == g)
-                    };
-                    if !fits(lookup(b, d)?, gb * gd) || !fits(lookup(c, d)?, gc * gd) {
-                        continue;
-                    }
-                    let tile = [a32, b, c, d];
-                    for &u in &tile {
-                        slots[u as usize] += 1;
-                    }
-                    tiles.push(tile);
-                    if slots[a] >= 2 || slots[b as usize] >= 2 || slots[c as usize] >= 2 {
-                        break;
-                    }
-                }
-            }
-        }
+        scan_row(&mut seek, &mut slots, &mut tiles, a)?;
     }
     Ok(tiles)
 }
