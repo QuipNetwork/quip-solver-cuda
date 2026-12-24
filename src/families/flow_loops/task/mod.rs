@@ -43,7 +43,7 @@ use quip_solver_core::ising_generators::instance::Instance;
 use quip_solver_core::ising_generators::polariton::POLARITON_V1;
 use quip_solver_core::ising_generators::square::{charges, Boundary, SquareLattice};
 
-use super::section;
+use crate::metadata::section;
 
 mod baseline;
 mod residual;

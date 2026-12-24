@@ -5,10 +5,6 @@
 //! kind wins. A short or inconsistent buffer returns [`None`].
 
 /// Payload of the first section whose kind equals `kind`.
-///
-/// The family and cluster readers keep their copies until the next bucket
-/// switches them to this function, so production code does not call it yet.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn section(metadata: &[u8], kind: u16) -> Option<&[u8]> {
     let (count, mut rest) = metadata.split_first_chunk::<2>()?;

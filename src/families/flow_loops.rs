@@ -34,18 +34,3 @@ impl FlowProblem {
         device::run(self, device, starts, passes)
     }
 }
-
-// CPU-12 otsuka_sampler.rs:68-85: counted little-endian TLV sections.
-pub(crate) fn section(metadata: &[u8], kind: u16) -> Option<&[u8]> {
-    let (count, mut rest) = metadata.split_first_chunk::<2>()?;
-    for _ in 0..u16::from_le_bytes(*count) {
-        let (head, tail) = rest.split_first_chunk::<6>()?;
-        let len = usize::try_from(u32::from_le_bytes([head[2], head[3], head[4], head[5]])).ok()?;
-        let (payload, next) = tail.split_at_checked(len)?;
-        if u16::from_le_bytes([head[0], head[1]]) == kind {
-            return Some(payload);
-        }
-        rest = next;
-    }
-    None
-}

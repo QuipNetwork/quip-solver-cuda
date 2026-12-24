@@ -613,31 +613,21 @@ fn ell(rows: &[Vec<(usize, i32)>], width: usize) -> Result<(Vec<i32>, Vec<i32>),
 }
 
 fn metadata_pairs(region: &[u8]) -> Option<Vec<(u32, u32)>> {
-    let (count, mut rest) = region.split_first_chunk::<2>()?;
-    for _ in 0..u16::from_le_bytes(*count) {
-        let (header, tail) = rest.split_first_chunk::<6>()?;
-        let len = usize::try_from(u32::from_le_bytes(header[2..6].try_into().ok()?)).ok()?;
-        let (payload, next) = tail.split_at_checked(len)?;
-        rest = next;
-        if u16::from_le_bytes([header[0], header[1]]) != 3 {
-            continue;
-        }
-        let (count, data) = payload.split_first_chunk::<4>()?;
-        let (pairs, tail) = data.as_chunks::<8>();
-        if !tail.is_empty() || usize::try_from(u32::from_le_bytes(*count)).ok()? != pairs.len() {
-            return None;
-        }
-        return pairs
-            .iter()
-            .map(|p| {
-                Some((
-                    u32::from_le_bytes(p[..4].try_into().ok()?),
-                    u32::from_le_bytes(p[4..].try_into().ok()?),
-                ))
-            })
-            .collect();
+    let payload = crate::metadata::section(region, 3)?;
+    let (count, data) = payload.split_first_chunk::<4>()?;
+    let (pairs, tail) = data.as_chunks::<8>();
+    if !tail.is_empty() || usize::try_from(u32::from_le_bytes(*count)).ok()? != pairs.len() {
+        return None;
     }
-    None
+    pairs
+        .iter()
+        .map(|p| {
+            Some((
+                u32::from_le_bytes(p[..4].try_into().ok()?),
+                u32::from_le_bytes(p[4..].try_into().ok()?),
+            ))
+        })
+        .collect()
 }
 
 /// Scale applied to the weak couplings (|J| < 500 milli) of a family model while it anneals.

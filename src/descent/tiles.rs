@@ -63,7 +63,7 @@ pub fn instance_tiles(graph: &IsingGraph, instance: &Instance) -> Result<Vec<[u3
     {
         return Err("the job coefficients differ from the instance".to_owned());
     }
-    let payload = crate::families::flow_loops::section(instance.metadata(), TILES_SECTION)
+    let payload = crate::metadata::section(instance.metadata(), TILES_SECTION)
         .ok_or_else(|| "the instance has no tile section".to_owned())?;
     parse_tiles(payload, n).ok_or_else(|| "the tile section is malformed".to_owned())
 }

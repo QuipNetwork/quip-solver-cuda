@@ -22,6 +22,8 @@
 pub mod accept_table;
 pub mod bench;
 pub mod capacity;
+#[doc(hidden)]
+pub mod cli_common;
 pub mod cluster;
 pub mod coefficients;
 pub mod corpus;

@@ -92,7 +92,8 @@ fn charge_labels(
     side: u16,
     missing: &DipolarError,
 ) -> Result<Vec<Option<i8>>, DipolarError> {
-    let mut charges = Reader(section(region, KIND_CHARGES).ok_or_else(|| missing.clone())?);
+    let mut charges =
+        Reader(crate::metadata::section(region, KIND_CHARGES).ok_or_else(|| missing.clone())?);
     if charges.u16() != Some(side) {
         return Err(DipolarError::Metadata("the charge side is not the side"));
     }
@@ -107,7 +108,8 @@ fn charge_labels(
 }
 
 fn incidence_positions(region: &[u8], missing: &DipolarError) -> Result<Vec<u32>, DipolarError> {
-    let mut incidence = Reader(section(region, KIND_INCIDENCE).ok_or_else(|| missing.clone())?);
+    let mut incidence =
+        Reader(crate::metadata::section(region, KIND_INCIDENCE).ok_or_else(|| missing.clone())?);
     incidence.take(4).ok_or_else(|| missing.clone())?;
     let (chunks, tail) = incidence.0.as_chunks::<4>();
     if !tail.is_empty() {
@@ -120,7 +122,8 @@ fn defect_record(
     region: &[u8],
     missing: &DipolarError,
 ) -> Result<(Stored, Vec<u32>, Vec<u32>), DipolarError> {
-    let mut defects = Reader(section(region, KIND_DEFECTS).ok_or_else(|| missing.clone())?);
+    let mut defects =
+        Reader(crate::metadata::section(region, KIND_DEFECTS).ok_or_else(|| missing.clone())?);
     let weight = defects.u64().ok_or_else(|| missing.clone())?;
     let dropped = defects.u64().ok_or_else(|| missing.clone())?;
     let commitment: [u8; 32] = defects
@@ -168,19 +171,4 @@ impl Request {
             stored,
         ))
     }
-}
-
-// CPU-13 otsuka_sampler.rs:71-83, section framing shared by family metadata.
-fn section(metadata: &[u8], kind: u16) -> Option<&[u8]> {
-    let (count, mut rest) = metadata.split_first_chunk::<2>()?;
-    for _ in 0..u16::from_le_bytes(*count) {
-        let (head, tail) = rest.split_first_chunk::<6>()?;
-        let len = usize::try_from(u32::from_le_bytes([head[2], head[3], head[4], head[5]])).ok()?;
-        let (payload, next) = tail.split_at_checked(len)?;
-        if u16::from_le_bytes([head[0], head[1]]) == kind {
-            return Some(payload);
-        }
-        rest = next;
-    }
-    None
 }

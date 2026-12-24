@@ -9,12 +9,13 @@ use clap::{Parser, Subcommand};
 use quip_solver_core::{run, CommonArgs};
 use quip_solver_cuda::bench::{run_bench, BenchAction};
 use quip_solver_cuda::capacity::{resolve, MSA_DEFAULT_NODES};
-use quip_solver_cuda::cuda_device::device_label_mismatch;
+use quip_solver_cuda::cli_common::{
+    default_miner_id, install_logging, probe_capacity, warn_device_label,
+};
 use quip_solver_cuda::headless::{
     config_invalid, open_unless_capabilities, run_unopened, HEADLESS_LIMITS,
 };
 use quip_solver_cuda::nvml_gov::UtilGovernor;
-use quip_solver_cuda::probe::open_and_print;
 use quip_solver_cuda::{cuda_msa_identity_at, KernelKind, MsaSampler};
 use std::process::ExitCode;
 
@@ -73,46 +74,19 @@ fn main() -> ExitCode {
             }
         };
     }
-    // Install a log sink before anything can fail. `quip-solver-core` reports
-    // every session error, including `--check` failures and a refused node
-    // capacity, through `tracing::error!`, and with no subscriber those
-    // records are dropped: the process exits non-zero having printed nothing.
-    // The bench path above sets its own scoped subscriber, so this stays off
-    // that branch.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&cli.common.log_level));
-    // `try_init` fails only when a subscriber is already installed, which is
-    // not an error here.
-    drop(
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .try_init(),
-    );
-
-    if cli.common.miner_id.is_none() {
-        cli.common.miner_id = Some(format!("cuda-{}", cli.device));
-    }
-
-    // Advisory only. The miner id is a wire label; the coordinator owns device
-    // selection and passes it as `--device N`. A disagreement means the caller
-    // sent no `--device` or sent a different one, and the process is about to
-    // mine on a GPU its label does not name — invisible from the coordinator
-    // side, which sees only the label.
-    if let Some(labelled) = device_label_mismatch(cli.common.miner_id.as_deref(), cli.device) {
-        tracing::warn!(
-            device = cli.device,
-            miner_id = %cli.common.miner_id.as_deref().unwrap_or_default(),
-            "miner id names CUDA device {labelled} but --device selects {}; the label is \
-             advisory and does not select the device. If the caller is quip-coordinator, it \
-             predates the --device flag and needs upgrading",
-            cli.device
-        );
-    }
+    install_logging(&cli.common.log_level);
+    default_miner_id(&mut cli.common, cli.device);
+    warn_device_label(cli.common.miner_id.as_deref(), cli.device);
     // MSA has no compiled node array. Open at the floor to read device
     // limits, then apply the optional cap to the same memory snapshot.
-    if cli.probe_capacity {
-        return open_and_print(cli.device, KernelKind::Msa, MSA_DEFAULT_NODES, cli.json);
+    if let Some(code) = probe_capacity(
+        cli.device,
+        KernelKind::Msa,
+        MSA_DEFAULT_NODES,
+        cli.probe_capacity,
+        cli.json,
+    ) {
+        return code;
     }
     let mut device =
         match open_unless_capabilities(&cli.common, cli.device, KernelKind::Msa, MSA_DEFAULT_NODES)

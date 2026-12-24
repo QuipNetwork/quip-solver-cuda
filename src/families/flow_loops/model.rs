@@ -212,7 +212,7 @@ impl FlowProblem {
         let (mode, task) = LinkTask::from_instance(contract, params, instance)?;
         let weight = match mode {
             Mode::FlowStatic => {
-                let bytes = super::section(instance.metadata(), task::KIND_FLOW)
+                let bytes = crate::metadata::section(instance.metadata(), task::KIND_FLOW)
                     .ok_or(TaskError::Metadata)?;
                 u64::from_le_bytes(bytes[..8].try_into().map_err(|_| TaskError::Metadata)?)
             }
