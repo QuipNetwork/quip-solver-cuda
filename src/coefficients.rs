@@ -175,46 +175,102 @@ pub(crate) fn plan_with_unit(
     let s = i64::try_from(scale_milli).unwrap_or(i64::MAX);
     let max_coef = h.iter().chain(&j).map(|v| v.abs() / s).max().unwrap_or(0);
     let field = max_local_field(&h, &j, &graph.edges) / s;
-    let int8 = CoefficientPlan {
-        path: CoefficientPath::Int8,
-        scale_milli,
-    };
+    kernel_coefficient_plan(kind, &h, &j, scale_milli, max_coef, field)
+        .map(|plan| (plan, unit_mining))
+}
 
-    let plan = match kind {
-        KernelKind::Msa => {
-            let unit_h = h.iter().all(|v| matches!(v, -1000 | 0 | 1000));
-            let unit_j = j.iter().all(|v| v.abs() == 1000);
-            if unit_h && unit_j {
-                Ok(CoefficientPlan {
-                    path: CoefficientPath::Int8,
-                    scale_milli: 1000,
-                })
-            } else if field > MSA_WEIGHTED_MAX_FIELD {
-                Err(format!(
-                    "msa: local field {field} times the model's {scale_milli} milli step exceeds the weighted path's limit of {MSA_WEIGHTED_MAX_FIELD}"
-                ))
-            } else {
-                Ok(CoefficientPlan {
-                    path: if max_coef <= INT8_MAX_COEF { CoefficientPath::WeightedInt8 } else { CoefficientPath::Wide },
-                    scale_milli,
-                })
-            }
-        }
-        // Int8 Gibbs sums its field in float; past 2^24 it takes the integer wide path.
-        KernelKind::Gibbs if max_coef <= INT8_MAX_COEF && field <= GIBBS_FLOAT_EXACT_FIELD => {
-            Ok(int8)
-        }
-        KernelKind::Gibbs if field > WIDE_MAX_FIELD => Err(format!(
+fn kernel_coefficient_plan(
+    kind: KernelKind,
+    h: &[i64],
+    j: &[i64],
+    scale_milli: u64,
+    max_coef: i64,
+    field: i64,
+) -> Result<CoefficientPlan, String> {
+    match kind {
+        KernelKind::Msa => msa_coefficient_plan(h, j, scale_milli, max_coef, field),
+        KernelKind::Gibbs => gibbs_coefficient_plan(scale_milli, max_coef, field),
+        KernelKind::Sa => sa_coefficient_plan(scale_milli, max_coef, field),
+    }
+}
+
+fn msa_coefficient_plan(
+    h: &[i64],
+    j: &[i64],
+    scale_milli: u64,
+    max_coef: i64,
+    field: i64,
+) -> Result<CoefficientPlan, String> {
+    let unit_h = h.iter().all(|v| matches!(v, -1000 | 0 | 1000));
+    let unit_j = j.iter().all(|v| v.abs() == 1000);
+    if unit_h && unit_j {
+        return Ok(CoefficientPlan {
+            path: CoefficientPath::Int8,
+            scale_milli: 1000,
+        });
+    }
+    if field > MSA_WEIGHTED_MAX_FIELD {
+        return Err(format!(
+            "msa: local field {field} times the model's {scale_milli} milli step exceeds the weighted path's limit of {MSA_WEIGHTED_MAX_FIELD}"
+        ));
+    }
+    Ok(CoefficientPlan {
+        path: if max_coef <= INT8_MAX_COEF {
+            CoefficientPath::WeightedInt8
+        } else {
+            CoefficientPath::Wide
+        },
+        scale_milli,
+    })
+}
+
+// Int8 Gibbs sums its field in float; past 2^24 it takes the integer wide path.
+fn gibbs_coefficient_plan(
+    scale_milli: u64,
+    max_coef: i64,
+    field: i64,
+) -> Result<CoefficientPlan, String> {
+    if max_coef <= INT8_MAX_COEF && field <= GIBBS_FLOAT_EXACT_FIELD {
+        return Ok(CoefficientPlan {
+            path: CoefficientPath::Int8,
+            scale_milli,
+        });
+    }
+    if field > WIDE_MAX_FIELD {
+        return Err(format!(
             "gibbs: local field {field} times the model's {scale_milli} milli step exceeds the wide path's limit of {WIDE_MAX_FIELD}"
-        )),
-        KernelKind::Gibbs => Ok(CoefficientPlan { path: CoefficientPath::Wide, scale_milli }),
-        KernelKind::Sa if 2 * field <= INT8_MAX_DELTA => Ok(int8),
-        KernelKind::Sa if field > WIDE_MAX_FIELD => Err(format!(
+        ));
+    }
+    Ok(CoefficientPlan {
+        path: CoefficientPath::Wide,
+        scale_milli,
+    })
+}
+
+fn sa_coefficient_plan(
+    scale_milli: u64,
+    max_coef: i64,
+    field: i64,
+) -> Result<CoefficientPlan, String> {
+    if 2 * field <= INT8_MAX_DELTA {
+        return Ok(CoefficientPlan {
+            path: CoefficientPath::Int8,
+            scale_milli,
+        });
+    }
+    if field > WIDE_MAX_FIELD {
+        return Err(format!(
             "sa: local field {field} times the model's {scale_milli} milli step exceeds the wide path's limit of {WIDE_MAX_FIELD}"
-        )),
-        KernelKind::Sa => Ok(CoefficientPlan { path: if max_coef <= INT8_MAX_COEF { CoefficientPath::WeightedInt8 } else { CoefficientPath::Wide }, scale_milli }),
-    };
-    plan.map(|plan| (plan, unit_mining))
+        ));
+    }
+    Ok(CoefficientPlan {
+        path: if max_coef <= INT8_MAX_COEF {
+            CoefficientPath::WeightedInt8
+        } else {
+            CoefficientPath::Wide
+        },
+        scale_milli,
+    })
 }
 
 #[cfg(test)]

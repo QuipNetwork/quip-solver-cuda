@@ -14,145 +14,14 @@
 //! units; see `shared/quantum_proof_of_work.py`), so the int8 cast the
 //! original kernel relies on is lossless for real jobs.
 
-use crate::coefficients::to_milli;
 use quip_solver_core::IsingGraph;
 
-/// Chromatic color-block partition of a CSR graph's dense node indices.
-///
-/// `nodes` is grouped by color; `starts`/`counts` index into it per color.
-/// Same-color nodes are pairwise non-adjacent (independent set), which is
-/// all the kernel's per-color parallel update requires.
-///
-/// Field layout (crate-private; same-crate code may read them directly):
-/// - color `c` owns `nodes[starts[c] as usize .. (starts[c] + counts[c]) as usize]`
-/// - `starts.len() == counts.len() == num_colors as usize`
-/// - `counts.iter().sum::<i32>() == nodes.len() as i32` (equals `n`)
-///
-/// # Examples
-///
-/// External callers only observe coloring through the public topology +
-/// `fill_coefficients` surface; the partition fields are `pub(crate)`.
-///
-/// ```
-/// use quip_solver_cuda::{IsingGraph, topology::{SelfFeedingTopology, fill_coefficients}};
-///
-/// let graph = IsingGraph::new(
-///     vec![0.0, 0.0, 0.0, 0.0],
-///     vec![1.0, 1.0, 1.0, 1.0],
-///     vec![(0, 1), (1, 2), (2, 3), (3, 0)],
-/// );
-/// let topology = SelfFeedingTopology::build(&graph);
-/// // Proper coloring is an internal invariant of `build`; public surface is
-/// // the exact CSR layout produced by `fill_coefficients`.
-/// let (j_csr, h_i8) = fill_coefficients::<i8>(&topology, &graph, 1000).unwrap();
-/// assert_eq!(h_i8, vec![0, 0, 0, 0]);
-/// assert_eq!(j_csr.len(), 8); // 4 undirected edges × 2 directed halves
-/// assert!(j_csr.iter().all(|&v| v == 1));
-/// ```
-#[derive(Clone, Debug)]
-pub struct ColorBlocks {
-    pub(crate) starts: Vec<i32>,
-    pub(crate) counts: Vec<i32>,
-    pub(crate) nodes: Vec<i32>,
-    pub(crate) num_colors: i32,
-}
+mod coloring;
+mod packing;
 
-impl ColorBlocks {
-    /// Dense Gibbs updates nodes serially, so every node can own a colour.
-    pub(crate) fn serial(n: usize) -> Self {
-        let num_colors = i32::try_from(n).expect("validated kernel node count");
-        Self {
-            starts: (0..num_colors).collect(),
-            counts: vec![1; n],
-            nodes: (0..num_colors).collect(),
-            num_colors,
-        }
-    }
-}
-
-/// Greedy (Welsh-Powell) coloring of a CSR adjacency: process nodes in
-/// degree-descending order, assign the smallest color unused by any
-/// already-colored neighbor. Not the Zephyr-optimal 4-coloring, but valid
-/// for any graph and typically close to it for sparse Ising topologies.
-///
-/// Working types stay `usize` for the traversal; convert to `i32` only when
-/// packing `ColorBlocks` for the kernel ABI. CSR `row_ptr`/`col_ind` values
-/// are non-negative and in-range by construction of [`SelfFeedingTopology::build`]
-/// (out-of-range endpoints are skipped; self-loops and sorted adj stay ≥ 0).
-#[allow(
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap
-)]
-fn greedy_color(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> ColorBlocks {
-    if n == 0 {
-        return ColorBlocks {
-            starts: Vec::new(),
-            counts: Vec::new(),
-            nodes: Vec::new(),
-            num_colors: 0,
-        };
-    }
-    // CSR i32 → usize for host indexing; values non-negative by construction.
-    let degree = |i: usize| (row_ptr[i + 1] - row_ptr[i]) as usize;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by_key(|&i| std::cmp::Reverse(degree(i)));
-
-    // `usize::MAX` = uncolored; colors otherwise in `0..n`.
-    let mut color_of = vec![usize::MAX; n];
-    let mut used = vec![false; n]; // reused scratch, cleared per node
-    for &node in &order {
-        let start = row_ptr[node] as usize;
-        let end = row_ptr[node + 1] as usize;
-        let mut touched: Vec<usize> = Vec::with_capacity(end - start);
-        for &nbr in &col_ind[start..end] {
-            // nbr is a node id written by build; always in 0..n.
-            let c = color_of[nbr as usize];
-            if c != usize::MAX {
-                used[c] = true;
-                touched.push(c);
-            }
-        }
-        let mut c = 0usize;
-        while c < n && used[c] {
-            c += 1;
-        }
-        color_of[node] = c;
-        for t in touched {
-            used[t] = false;
-        }
-    }
-
-    let num_colors = color_of
-        .iter()
-        .copied()
-        .filter(|&c| c != usize::MAX)
-        .max()
-        .map_or(0, |m| m + 1);
-    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); num_colors];
-    for (i, &c) in color_of.iter().enumerate() {
-        if c != usize::MAX {
-            groups[c].push(i);
-        }
-    }
-    // Pack ColorBlocks: host usize → kernel i32 only at this boundary.
-    let mut starts = Vec::with_capacity(groups.len());
-    let mut counts = Vec::with_capacity(groups.len());
-    let mut nodes = Vec::with_capacity(n);
-    let mut cur = 0i32;
-    for g in &groups {
-        starts.push(cur);
-        counts.push(g.len() as i32);
-        nodes.extend(g.iter().map(|&i| i as i32));
-        cur += g.len() as i32;
-    }
-    ColorBlocks {
-        starts,
-        counts,
-        nodes,
-        num_colors: num_colors as i32,
-    }
-}
+pub use coloring::ColorBlocks;
+pub use packing::fill_coefficients;
+pub(crate) use packing::{fill_real_coefficients, real_coefficient};
 
 /// Fixed CSR topology shared by every nonce/slot in a self-feeding session.
 ///
@@ -253,7 +122,7 @@ impl SelfFeedingTopology {
         row_ptr[n] = col_ind.len() as i32;
         let nnz = col_ind.len();
 
-        let colors = greedy_color(n, &row_ptr, &col_ind);
+        let colors = coloring::greedy_color(n, &row_ptr, &col_ind);
 
         Self {
             n,
@@ -273,135 +142,6 @@ impl SelfFeedingTopology {
             .max()
             .unwrap_or(0)
     }
-}
-
-/// One coefficient in kernel units: `milli / scale_milli`, exactly.
-fn scaled<T: TryFrom<i64>>(v: f64, scale_milli: i64) -> Result<T, String> {
-    let milli = to_milli(v).ok_or_else(|| format!("coefficient {v} is not a whole milli value"))?;
-    if milli % scale_milli != 0 {
-        return Err(format!(
-            "coefficient {v} is not a multiple of {scale_milli} milli"
-        ));
-    }
-    T::try_from(milli / scale_milli).map_err(|_| {
-        format!("coefficient {v} at {scale_milli} milli per unit does not fit the kernel type")
-    })
-}
-
-/// Write one job's `h`/`J`, in kernel units, into the topology's CSR layout.
-///
-/// `scale_milli` comes from [`crate::coefficients::plan`]. `T` is `i8` for the
-/// int8 kernels and `i32` for the wide SA kernel. A value that is off the
-/// scale or does not fit `T` is an error, never a rounded or saturated value:
-/// the plan already admitted this job, so an error here is a bug between the
-/// two, and the caller refuses the job.
-///
-/// Correct placement of `J` requires that the caller's graph matches the
-/// establishing graph's node count and edge order (checked by the session layer).
-///
-/// `j_csr` has length `topology.nnz`, and `h` has length `graph.h.len()`.
-/// Positions that no edge touches stay `0`. Out-of-range edge indices are
-/// skipped, and a missing `j[k]` counts as `0`. A self-loop writes only the
-/// forward CSR half.
-///
-/// # Errors
-///
-/// A message if `scale_milli` is zero or out of range.
-/// A message naming the first coefficient that is not exact in `T` at
-/// `scale_milli`.
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_cuda::{IsingGraph, topology::{SelfFeedingTopology, fill_coefficients}};
-///
-/// let graph = IsingGraph::new(vec![1.0, -1.0], vec![5.0], vec![(0, 1)]);
-/// let topology = SelfFeedingTopology::build(&graph);
-/// let (j_csr, h) = fill_coefficients::<i8>(&topology, &graph, 1000).unwrap();
-/// assert_eq!(h, vec![1, -1]);
-/// assert_eq!(j_csr, vec![5, 5]); // both directed halves
-/// ```
-pub fn fill_coefficients<T>(
-    topology: &SelfFeedingTopology,
-    graph: &IsingGraph,
-    scale_milli: u64,
-) -> Result<(Vec<T>, Vec<T>), String>
-where
-    T: Copy + Default + TryFrom<i64>,
-{
-    if scale_milli == 0 {
-        return Err("scale must be positive".to_string());
-    }
-    let scale = i64::try_from(scale_milli)
-        .map_err(|_| format!("scale {scale_milli} milli is out of range"))?;
-    if scale == 1000 && crate::coefficients::is_unit_mining(graph) {
-        // Select the converter once, after validating every literal coefficient.
-        return fill_converted(topology, graph, |v| {
-            let units = if v == 0.0 {
-                0
-            } else if v.is_sign_negative() {
-                -1
-            } else {
-                1
-            };
-            T::try_from(units).map_err(|_| {
-                format!("coefficient {v} at 1000 milli per unit does not fit the kernel type")
-            })
-        });
-    }
-    fill_converted(topology, graph, |v| scaled(v, scale))
-}
-
-pub(crate) fn fill_real_coefficients(
-    topology: &SelfFeedingTopology,
-    graph: &IsingGraph,
-) -> Result<(Vec<f32>, Vec<f32>), String> {
-    fill_converted(topology, graph, real_coefficient)
-}
-
-#[allow(clippy::cast_possible_truncation)] // Real entry points explicitly select f32 storage.
-pub(crate) fn real_coefficient(value: f64) -> Result<f32, String> {
-    let narrowed = value as f32;
-    if !narrowed.is_finite() || (value != 0.0 && narrowed.abs() < f32::MIN_POSITIVE) {
-        return Err(format!(
-            "real coefficient {value} is outside the finite f32 range"
-        ));
-    }
-    Ok(narrowed)
-}
-
-fn fill_converted<T: Copy + Default>(
-    topology: &SelfFeedingTopology,
-    graph: &IsingGraph,
-    convert: impl Fn(f64) -> Result<T, String>,
-) -> Result<(Vec<T>, Vec<T>), String> {
-    let mut j_csr = vec![T::default(); topology.nnz];
-    for (k, &(pos_ij, pos_ji)) in topology.edge_pos.iter().enumerate() {
-        // quip-miner-cuda-2sg: fallible get. edge_pos is sized from the
-        // establishing graph, and the caller's graph.edges may be shorter.
-        let Some(&(u, v)) = graph.edges.get(k) else {
-            continue;
-        };
-        if u >= topology.n || v >= topology.n {
-            continue;
-        }
-        // Dense diagonals stay zero. Self-loops are constant terms included
-        // by host scoring and must not contribute to spin-flip deltas.
-        if u == v && topology.row_ptr.is_empty() {
-            continue;
-        }
-        let val = convert(graph.j.get(k).copied().unwrap_or(0.0))?;
-        j_csr[pos_ij as usize] = val;
-        if u != v {
-            j_csr[pos_ji as usize] = val;
-        }
-    }
-    let h = graph
-        .h
-        .iter()
-        .map(|&v| convert(v))
-        .collect::<Result<Vec<T>, _>>()?;
-    Ok((j_csr, h))
 }
 
 #[cfg(test)]
