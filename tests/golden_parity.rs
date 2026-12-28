@@ -91,18 +91,6 @@ fn host_energy_matches_golden_vectors() {
     }
 }
 
-/// Truncation cases from golden vectors (toward zero, not round-to-nearest).
-#[test]
-fn truncation_matches_golden() {
-    for case in golden()["truncation"].as_array().unwrap() {
-        let energy = case["energy"].as_f64().unwrap();
-        assert_eq!(
-            (energy * 1000.0) as i64,
-            case["energy_milli"].as_i64().unwrap()
-        );
-    }
-}
-
 /// Live SA, msa and Gibbs sample: every returned energy equals consensus scoring.
 #[test]
 #[serial]

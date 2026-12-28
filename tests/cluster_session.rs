@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 /// runner can take several seconds longer than an idle card.
 const PHASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Cloned backends share these counters across worker threads. The test keeps
+/// the same handles and reads them after the run.
 #[derive(Clone, Default)]
 struct FakeDevice {
     launches: Arc<Mutex<usize>>,
@@ -77,6 +79,8 @@ impl ClusterBackend for FakeDevice {
     }
 }
 
+/// Cloned backends share these counters across worker threads. The test keeps
+/// the same handles and reads them after the run.
 #[derive(Clone, Default)]
 struct FakeSa {
     calls: Arc<Mutex<usize>>,
@@ -194,8 +198,8 @@ fn every_read_is_returned_in_order_and_rescored() {
     };
     assert_eq!(reads.len(), 3);
     assert_eq!(
-        reads.iter().map(|r| r.spins.clone()).collect::<Vec<_>>(),
-        [vec![1, -1], vec![-1, 1], vec![1, -1]]
+        reads.iter().map(|r| r.spins.as_slice()).collect::<Vec<_>>(),
+        [&[1_i8, -1][..], &[-1, 1], &[1, -1]]
     );
     assert!(reads.iter().all(|r| r.energy_milli == 1000));
 }

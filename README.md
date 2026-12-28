@@ -472,7 +472,7 @@ QUIP_DRIVER_BUDGET=1 QUIP_DRIVER_BUDGET_WINDOW=300 \
 QUIP_DRIVER_BUDGET_OUT=/tmp/soak_budget.jsonl \
 QUIP_SOAK_MINUTES=240 QUIP_SOAK_SAMPLE_SECS=120 \
 QUIP_SOAK_SAMPLE_OUT=/tmp/soak_samples.csv \
-cargo test --release --test driver_budget_soak -- --ignored --nocapture
+cargo test --release --features long-tests --test driver_budget_soak -- --ignored --nocapture
 ```
 
 Read the clock column before the throughput column. A card that throttles on

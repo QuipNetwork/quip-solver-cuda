@@ -1,6 +1,6 @@
 //! On-demand compilation and checked launch of the constrained chain kernel.
 
-use super::{score, FlowProblem, FlowRun, LoopError};
+use super::model::{score, FlowProblem, FlowRun, LoopError};
 use crate::cuda_device::{compile_for_arch, device_arch, driver_version};
 use crate::jit_cache;
 use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};

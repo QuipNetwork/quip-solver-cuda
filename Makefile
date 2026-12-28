@@ -26,7 +26,9 @@ test: ci-image
 test-archs: ci-image
 	$(RUN_CI) cargo test --release --test arch_coverage -- --include-ignored
 
-# test-gpu runs the fast GPU suite with CI time limits; test-long adds manual long tests.
+# test-gpu warns at 10s and fails at 30s. CI warns at 15s and fails at 90s.
+# Shared runners and cold compiles can exceed the local 30s failure limit.
+# test-long adds the manual long GPU tests.
 test-gpu: ci-image
 	$(RUN_GPU) env RUSTC_BOOTSTRAP=1 RUST_TEST_TIME_UNIT=10000,30000 \
 	    RUST_TEST_TIME_INTEGRATION=10000,30000 RUST_TEST_TIME_DOCTEST=10000,30000 \

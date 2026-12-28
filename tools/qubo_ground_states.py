@@ -74,7 +74,8 @@ def fixture_name(source):
 def solve_file(source, partial_dir, time_limit):
     """Save each completed solve atomically, so an interrupted batch can resume."""
     filename = fixture_name(source)
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     partial = partial_dir / f"{filename}.json"
     if partial.exists():
         cached = json.loads(partial.read_text())

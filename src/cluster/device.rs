@@ -1,5 +1,6 @@
 //! On-demand Otsuka cluster optimizer. Component updates are a heuristic.
 
+use super::work::ClusterWork;
 use super::{PrepareError, PreparedGraph, SpinError};
 use crate::capacity::{CLUSTER_STATIC_SHARED_BYTES, CLUSTER_THREADS};
 use crate::cuda_device::{compile_for_arch, device_arch, driver_version, CudaError};
@@ -476,7 +477,7 @@ fn houdayer_rounds(
 }
 
 struct WorkControl<'a> {
-    work: &'a super::sampler::ClusterWork,
+    work: &'a ClusterWork,
     stopped: &'a dyn Fn() -> bool,
     cancelled: &'a dyn Fn() -> bool,
     chunk: usize,
@@ -574,7 +575,7 @@ impl ClusterDevice {
     #[doc(hidden)]
     pub fn run_work(
         &mut self,
-        work: &super::sampler::ClusterWork,
+        work: &ClusterWork,
         stopped: &dyn Fn() -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ClusterRun, ClusterDeviceError> {
@@ -592,7 +593,7 @@ impl ClusterDevice {
     #[doc(hidden)]
     pub fn run_work_population(
         &mut self,
-        work: &super::sampler::ClusterWork,
+        work: &ClusterWork,
         stopped: &dyn Fn() -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ClusterRun, ClusterDeviceError> {
@@ -607,7 +608,7 @@ impl ClusterDevice {
     #[doc(hidden)]
     pub fn run_work_with_chunk_for_test(
         &mut self,
-        work: &super::sampler::ClusterWork,
+        work: &ClusterWork,
         chunk: usize,
     ) -> Result<ClusterRun, ClusterDeviceError> {
         self.run_work_chunked(work, &|| false, &|| false, chunk, false)
@@ -615,7 +616,7 @@ impl ClusterDevice {
 
     fn run_work_chunked(
         &mut self,
-        work: &super::sampler::ClusterWork,
+        work: &ClusterWork,
         stopped: &dyn Fn() -> bool,
         cancelled: &dyn Fn() -> bool,
         chunk: usize,

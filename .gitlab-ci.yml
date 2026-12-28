@@ -141,7 +141,7 @@ arch-coverage:
           - .gitlab/ci-toolchain.Dockerfile
           - .gitlab-ci.yml
   script:
-    - cargo test --release --test arch_coverage -- --include-ignored
+    - RUSTC_BOOTSTRAP=1 cargo test --release --test arch_coverage -- --include-ignored -Z unstable-options --report-time
 
 # The fast suite, on GPU hardware, on every branch pipeline. The `cuda` tag
 # selects the GPU hosts (lovelace, finney), whose docker runners expose the
@@ -164,8 +164,8 @@ test:
     # The arch-coverage job runs the architecture matrix.
     QUIP_SKIP_ARCH_COVERAGE: "1"
     # libtest's --ensure-time is unstable and requires RUSTC_BOOTSTRAP.
-    # Shared GPU runners and cold NVRTC JIT compiles can stretch 5-10s tests
-    # past 30s; warn at 15s and fail hangs at 90s.
+    # make test-gpu warns at 10s and fails at 30s. This job warns at 15s and
+    # fails at 90s. Shared runners and cold NVRTC compiles can exceed 30s.
     RUSTC_BOOTSTRAP: "1"
     RUST_TEST_TIME_UNIT: "15000,90000"
     RUST_TEST_TIME_INTEGRATION: "15000,90000"

@@ -12,8 +12,10 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream};
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
 use std::fmt;
 use std::sync::Arc;
-use thiserror::Error;
 use tracing::trace_span;
+
+pub use crate::cuda_error::CudaError;
+pub use crate::kernel::{MsaLane, DEFAULT_MSA_LANE};
 
 const SA_SRC: &str = include_str!("../kernels/sa.cu");
 /// NVRTC define selecting the wide SA coefficient and delta types.
@@ -37,18 +39,6 @@ pub const MSA_LANE_F32_DEFINE: &str = "-DQUIP_MSA_LANE_F32";
 pub const MSA_COEF_I8_DEFINE: &str = "-DQUIP_MSA_COEF_I8";
 /// NVRTC define selecting f32 coefficient storage on the floating-point lane.
 pub const MSA_COEF_F32_DEFINE: &str = "-DQUIP_MSA_COEF_F32";
-
-/// Lane arithmetic used by weighted MSA.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MsaLane {
-    /// Integer-only Metropolis decisions, consistent across GPU models.
-    I32,
-    /// Floating-point Metropolis decisions using `__expf`.
-    F32,
-}
-
-/// I32 is the default selected by `docs/benchmarks/2026-10-msa-weighted-lanes.md`.
-pub const DEFAULT_MSA_LANE: MsaLane = MsaLane::I32;
 
 /// Every GPU architecture the miner supports: the intersection of what NVRTC
 /// 12.9 targets natively (`sm_50..sm_121`, measured via `nvrtcGetSupportedArchs`
@@ -137,29 +127,6 @@ pub fn require_libraries() -> Result<(), CudaError> {
         ));
     }
     Ok(())
-}
-
-/// Failures from opening a device or compiling its kernels.
-#[derive(Debug, Error)]
-pub enum CudaError {
-    /// A CUDA driver call failed; the payload is the driver's own message.
-    #[error("CUDA driver: {0}")]
-    Driver(String),
-    /// A requested node capacity was refused before any compile.
-    #[error("node capacity: {0}")]
-    Capacity(#[from] crate::capacity::CapacityError),
-    /// NVRTC rejected the kernel source for the selected architecture.
-    #[error("NVRTC compile: {0}")]
-    Compile(String),
-    /// `device_index` is past the number of devices visible to this process.
-    #[error("no CUDA device at index {0}")]
-    NoDevice(usize),
-}
-
-impl From<cudarc::driver::DriverError> for CudaError {
-    fn from(e: cudarc::driver::DriverError) -> Self {
-        CudaError::Driver(e.to_string())
-    }
 }
 
 /// Compile CUDA source with NVRTC for one specific architecture.
