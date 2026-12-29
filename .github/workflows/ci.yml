@@ -36,6 +36,9 @@ jobs:
     permissions:
       contents: read
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
       credentials:
@@ -64,7 +67,7 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository) &&
       github.ref_type != 'tag'
     runs-on: [self-hosted, linux, amd64, docker]
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: read
@@ -99,6 +102,9 @@ jobs:
     permissions:
       contents: read
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
       credentials:
@@ -134,11 +140,14 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository) &&
       (needs.tag-on-main.result == 'success' || needs.tag-on-main.result == 'skipped')
     runs-on: [self-hosted, linux, amd64, docker]
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
       credentials:
