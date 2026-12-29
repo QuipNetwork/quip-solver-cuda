@@ -142,6 +142,12 @@ jobs:
         run: |
           set -euo pipefail
           nvidia-smi
+          # The GPU hosts also run other work. Device 0 must be the card with
+          # the most free memory. The other cards stay visible for the tests that need two.
+          CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=memory.free,uuid --format=csv,noheader,nounits |
+            sort -t, -k1,1nr | awk -F', ' '{ print $2 }' | paste -sd, -)
+          export CUDA_VISIBLE_DEVICES
+          echo "Card order: $CUDA_VISIBLE_DEVICES"
           cargo fmt --all --check
           cargo clippy --release --all-targets --all-features -- -D warnings
           cargo test --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
