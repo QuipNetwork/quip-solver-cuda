@@ -1,0 +1,214 @@
+# Tests, the Linux amd64 release build, and GitHub Releases.
+# Translated from .gitlab-ci.yml. GPU tests use the cuda runner label.
+# Linux jobs run in ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885.
+# After a Toolchain rebuild, replace this digest with the one that job prints.
+# GHCR must contain the digest before these jobs can start.
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["*"]
+
+permissions: {}
+
+concurrency:
+  group: ci-quip-solver-cuda-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_HOME: ${{ github.workspace }}/.cargo
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN_IMAGE: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
+  BINS: quip-cuda-dipolar quip-cuda-flow-loops quip-cuda-gibbs quip-cuda-msa quip-cuda-msa-descent quip-cuda-otsuka quip-cuda-sa quip-cuda-torus
+
+jobs:
+  tag-on-main:
+    name: tag-on-main
+    if: >-
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.ref_type == 'tag'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Require the tag commit on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "$DEFAULT_BRANCH"
+          git merge-base --is-ancestor "$COMMIT_SHA" FETCH_HEAD
+
+  arch-coverage:
+    name: arch-coverage
+    if: >-
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.ref_type != 'tag'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Architecture coverage
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo test --release --test arch_coverage -- --include-ignored -Z unstable-options --report-time
+
+  test:
+    name: test
+    # One GPU test at a time. A second job on the same card fails the capacity tests.
+    concurrency:
+      group: quip-solver-cuda-gpu
+      cancel-in-progress: false
+    if: >-
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.ref_type != 'tag'
+    runs-on: [self-hosted, linux, amd64, docker, cuda]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --gpus all
+    env:
+      QUIP_SKIP_ARCH_COVERAGE: "1"
+      RUSTC_BOOTSTRAP: "1"
+      RUST_TEST_TIME_UNIT: "15000,90000"
+      RUST_TEST_TIME_INTEGRATION: "15000,90000"
+      RUST_TEST_TIME_DOCTEST: "15000,90000"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: GPU tests
+        run: |
+          set -euo pipefail
+          nvidia-smi
+          cargo fmt --all --check
+          cargo clippy --release --all-targets --all-features -- -D warnings
+          cargo test --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
+
+  build-amd64:
+    name: build-amd64
+    needs: [tag-on-main]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (needs.tag-on-main.result == 'success' || needs.tag-on-main.result == 'skipped')
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cuda/ci-toolchain@sha256:5ebdbbd387d4a04a24a439f0ea2f43e41ba04e6ed161360807b8714758e7d885
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the binary list and build
+        run: |
+          set -euo pipefail
+          declared=$(cargo metadata --no-deps --format-version 1 | tr '{' '\n' \
+            | sed -n 's/.*"kind":\["bin"\].*"name":"\([^"]*\)".*/\1/p' | LC_ALL=C sort | tr '\n' ' ')
+          # shellcheck disable=SC2086
+          listed=$(printf '%s\n' $BINS | LC_ALL=C sort | tr '\n' ' ')
+          if [ "$declared" != "$listed" ]; then
+            echo "BINS does not match the manifest's binary targets" >&2
+            echo "  manifest: $declared" >&2
+            echo "  BINS:     $listed" >&2
+            exit 1
+          fi
+          cargo build --release --bins
+          mkdir -p dist
+          # shellcheck disable=SC2086
+          for b in $BINS; do
+            cp "target/release/${b}" "dist/${b}-linux-amd64"
+          done
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-amd64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: [test, arch-coverage, build-amd64]
+    if: >-
+      always() &&
+      github.ref_type == 'tag' &&
+      needs.build-amd64.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      (needs.arch-coverage.result == 'success' || needs.arch-coverage.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-amd64
+          path: release-assets
+
+      - name: Stage binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find release-assets -type f -exec cp {} dist/ \;
+          find dist -type f | LC_ALL=C sort
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          name: quip-solver-cuda ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
