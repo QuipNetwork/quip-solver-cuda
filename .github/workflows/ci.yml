@@ -63,6 +63,12 @@ jobs:
           git fetch --quiet origin "$DEFAULT_BRANCH"
           git merge-base --is-ancestor "$COMMIT_SHA" FETCH_HEAD
 
+      # The GPU runners are permanent. Files that root leaves here block the
+      # checkout of the next job that runs outside a container.
+      - name: Return the workspace to the runner user
+        if: always()
+        run: chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"
+
   arch-coverage:
     name: arch-coverage
     if: >-
@@ -89,6 +95,12 @@ jobs:
         env:
           RUSTC_BOOTSTRAP: "1"
         run: cargo test --release --test arch_coverage -- --include-ignored -Z unstable-options --report-time
+
+      # The GPU runners are permanent. Files that root leaves here block the
+      # checkout of the next job that runs outside a container.
+      - name: Return the workspace to the runner user
+        if: always()
+        run: chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"
 
   test:
     name: test
@@ -133,6 +145,12 @@ jobs:
           cargo fmt --all --check
           cargo clippy --release --all-targets --all-features -- -D warnings
           cargo test --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
+
+      # The GPU runners are permanent. Files that root leaves here block the
+      # checkout of the next job that runs outside a container.
+      - name: Return the workspace to the runner user
+        if: always()
+        run: chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"
 
   build-amd64:
     name: build-amd64
@@ -188,6 +206,12 @@ jobs:
           name: dist-linux-amd64
           path: dist/
           if-no-files-found: error
+
+      # The GPU runners are permanent. Files that root leaves here block the
+      # checkout of the next job that runs outside a container.
+      - name: Return the workspace to the runner user
+        if: always()
+        run: chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"
 
   release:
     name: release
