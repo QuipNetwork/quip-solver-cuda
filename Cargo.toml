@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.97"
 description = "CUDA Ising miners: simulated annealing, multi-spin coded annealing and heat-bath Gibbs (v0.3)"
 license = "AGPL-3.0-or-later"
-repository = "https://gitlab.com/quip.network/quip-solver-cuda"
+repository = "https://github.com/QuipNetwork/quip-solver-cuda"
 
 [features]
 long-tests = []
