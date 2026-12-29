@@ -51,6 +51,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Require the tag commit on the default branch
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
