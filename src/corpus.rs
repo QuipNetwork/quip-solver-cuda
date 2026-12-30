@@ -76,9 +76,9 @@ pub enum CorpusError {
 /// Decode a 64-char hex nonce into its 32 raw bytes.
 fn hex_to_32(hex: &str) -> Result<[u8; 32], String> {
     let hex = hex.trim();
-    if hex.len() != 64 {
+    if !hex.is_ascii() || hex.len() != 64 {
         return Err(format!(
-            "nonce must be un-prefixed 64-char hex (32 bytes), got {} chars",
+            "nonce must be un-prefixed 64-char ASCII hex (32 bytes), got {} bytes",
             hex.len()
         ));
     }
@@ -333,6 +333,16 @@ mod tests {
         let spec = parse_topology_spec(RING4).unwrap();
         let corpus = "{\"nonce\":\"ok\"}\n";
         let err = parse_corpus(corpus, &spec, None).unwrap_err();
+        assert!(matches!(err, CorpusError::Record { line: 1, .. }));
+    }
+
+    #[test]
+    fn non_ascii_64_byte_nonce_is_a_record_error_without_panicking() {
+        let spec = parse_topology_spec(RING4).unwrap();
+        let bad = format!("0\u{00e9}{}", "0".repeat(61));
+        assert_eq!(bad.len(), 64);
+        let corpus = format!("{{\"nonce\":\"{bad}\"}}\n");
+        let err = parse_corpus(&corpus, &spec, None).unwrap_err();
         assert!(matches!(err, CorpusError::Record { line: 1, .. }));
     }
 

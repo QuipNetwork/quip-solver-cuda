@@ -148,14 +148,18 @@ pub fn msa_max_model(
     // SA's search past its local frame drop.
     let mut low = 0;
     if let Connectivity::Degree(d) = conn {
+        if d >= high {
+            return conn.shape(0);
+        }
         if d > 0 {
             #[allow(
                 clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss
             )]
-            let first_sparse =
-                ((d as f64 / msa_dense_speed_crossover(precision)).ceil() as usize + 2).max(d + 1);
+            let first_sparse = ((d as f64 / msa_dense_speed_crossover(precision)).ceil() as usize)
+                .saturating_add(2)
+                .max(d.saturating_add(1));
             if first_sparse <= high && at(first_sparse) <= limits.usable_bytes() {
                 low = first_sparse;
             } else {

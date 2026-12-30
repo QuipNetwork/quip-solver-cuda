@@ -810,3 +810,38 @@ fn gpu_analytic_charges_zero_work_and_bounded_walks() {
         }
     }
 }
+
+#[test]
+fn state_delta_and_apply_reject_repeated_links_without_mutating() {
+    let (_, problem) = L2_CASES[0].problem(1);
+    let spins = problem.start_state().unwrap();
+    let mut state = State::new(&problem, &spins).unwrap();
+    let before_spins = state.spins().to_vec();
+    let before_score = state.score();
+    let single_delta = state.delta(&problem, &[0]).unwrap();
+
+    assert_eq!(
+        state.delta(&problem, &[0, 0]),
+        Err(DipolarError::Move(MoveFault::RepeatedLink(0)))
+    );
+    assert_eq!(
+        state.apply(&problem, &[0, 0]),
+        Err(DipolarError::Move(MoveFault::RepeatedLink(0)))
+    );
+    assert_eq!(state.spins(), before_spins.as_slice());
+    assert_eq!(state.score(), before_score);
+    assert_eq!(state.delta(&problem, &[0]).unwrap(), single_delta);
+}
+
+#[test]
+fn dipolar_state_rejects_incompatible_problem_dimensions() {
+    let (_, small) = L2_CASES[0].problem(1);
+    let (_, large) = L3.problem(1);
+    assert!(large.nodes() > small.nodes());
+    let mut small_state = State::new(&small, &small.start_state().unwrap()).unwrap();
+    let mut rng = Rng::new(42);
+
+    assert_eq!(small_state.delta(&large, &[0]), Err(DipolarError::Spins));
+    assert_eq!(small_state.apply(&large, &[0]), Err(DipolarError::Spins));
+    assert_eq!(large.propose(&small_state, &mut rng), None);
+}

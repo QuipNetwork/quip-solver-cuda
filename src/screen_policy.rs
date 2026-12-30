@@ -61,12 +61,8 @@ impl ScreenConfig {
         if let Some(value) = checked_value("probe_reads_log2", cfg.probe_reads_log2, 2..=5) {
             self.probe_reads_log2 = value;
         }
-        if let Some(value) = checked_value(
-            "probe_sweeps",
-            cfg.probe_sweeps,
-            1..=i64::try_from(MAX_PROBE_SWEEPS).expect("probe cap fits i64"),
-        ) {
-            self.probe_sweeps = usize::try_from(value).expect("probe cap fits usize");
+        if let Some(value) = checked_usize("probe_sweeps", cfg.probe_sweeps, 1..=MAX_PROBE_SWEEPS) {
+            self.probe_sweeps = value;
         }
     }
 
@@ -82,15 +78,31 @@ impl ScreenConfig {
 fn checked_value(
     name: &str,
     value: Option<i64>,
-    range: std::ops::RangeInclusive<i64>,
+    range: std::ops::RangeInclusive<u32>,
 ) -> Option<u32> {
     let value = value?;
-    if range.contains(&value) {
-        Some(u32::try_from(value).expect("screen ranges fit u32"))
-    } else {
-        tracing::error!(value, "invalid screen.{name}; retaining previous value");
-        None
+    if let Ok(parsed) = u32::try_from(value) {
+        if range.contains(&parsed) {
+            return Some(parsed);
+        }
     }
+    tracing::error!(value, "invalid screen.{name}; retaining previous value");
+    None
+}
+
+fn checked_usize(
+    name: &str,
+    value: Option<i64>,
+    range: std::ops::RangeInclusive<usize>,
+) -> Option<usize> {
+    let value = value?;
+    if let Ok(parsed) = usize::try_from(value) {
+        if range.contains(&parsed) {
+            return Some(parsed);
+        }
+    }
+    tracing::error!(value, "invalid screen.{name}; retaining previous value");
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

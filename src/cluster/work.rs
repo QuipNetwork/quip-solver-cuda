@@ -5,6 +5,7 @@
 
 /// Host schedule shared by real and fake launch drivers.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ClusterWork {
     /// Independent reads, in request order.
     pub reads: usize,

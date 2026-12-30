@@ -49,7 +49,11 @@ pub fn parse_tiles(payload: &[u8], n: usize) -> Option<Vec<[u32; 4]>> {
 /// malformed.
 pub fn instance_tiles(graph: &IsingGraph, instance: &Instance) -> Result<Vec<[u32; 4]>, String> {
     let n = graph.h.len();
-    if instance.node_ids().len() != n || instance.edges().len() != graph.edges.len() {
+    if instance.node_ids().len() != n
+        || instance.h().len() != n
+        || instance.edges().len() != graph.edges.len()
+        || instance.j().len() != graph.j.len()
+    {
         return Err("the instance does not fit its job graph".to_owned());
     }
     let same = |c: &f64, m: i32| milli(*c) == Some(i64::from(m));
