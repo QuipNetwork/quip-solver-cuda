@@ -98,7 +98,6 @@ fn topology_build_and_fill_coefficients_on_small_ring() {
     let (j_csr, h_i8) = fill_coefficients::<i8>(&topo, &graph, 1000).unwrap();
 
     assert_eq!(h_i8, vec![1i8, -1, 0, 1]);
-    assert_eq!(h_i8.len(), 4, "h length tracks node count");
     // 4 undirected edges → 8 directed CSR halves, each non-zero for |J|=1.
     assert_eq!(j_csr.len(), 8, "CSR nnz for a 4-edge undirected ring");
     assert_eq!(

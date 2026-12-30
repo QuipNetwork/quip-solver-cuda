@@ -76,7 +76,7 @@ Use `--nonces 1` to measure the time of one model alone.
 | `quip-cuda-otsuka` | Otsuka cluster annealing for `quip/twisted-ice-dimer` jobs, CUDA SA otherwise |
 | `quip-cuda-torus` | continuous-angle Collective Switched Motion (arXiv:2605.30355), shared-memory accelerated for planar and torus graphs |
 
-Each [release](https://github.com/QuipNetwork/quip-solver-cuda/-/releases)
+Each [release](https://github.com/QuipNetwork/quip-solver-cuda/releases)
 provides prebuilt `amd64` binaries.
 
 ## Model limits
@@ -164,7 +164,7 @@ driver but no NVRTC.
 
 ### Beta ladder
 
-This crate builds on release 0.0.18-rc2 of the solver contract and speaks protocol version 3.
+This crate builds on release 0.0.18 of the solver contract and speaks protocol version 3.
 It refuses a coordinator that answers with version 2, so update the coordinator first.
 
 A version 3 coordinator can send a beta range and a schedule kind. The solver takes each value from the first source that has it:
@@ -472,7 +472,7 @@ QUIP_DRIVER_BUDGET=1 QUIP_DRIVER_BUDGET_WINDOW=300 \
 QUIP_DRIVER_BUDGET_OUT=/tmp/soak_budget.jsonl \
 QUIP_SOAK_MINUTES=240 QUIP_SOAK_SAMPLE_SECS=120 \
 QUIP_SOAK_SAMPLE_OUT=/tmp/soak_samples.csv \
-cargo test --release --test driver_budget_soak -- --ignored --nocapture
+cargo test --release --features long-tests --test driver_budget_soak -- --ignored --nocapture
 ```
 
 Read the clock column before the throughput column. A card that throttles on

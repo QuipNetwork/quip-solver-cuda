@@ -94,7 +94,7 @@ jobs:
       - name: Architecture coverage
         env:
           RUSTC_BOOTSTRAP: "1"
-        run: cargo test --release --test arch_coverage -- --include-ignored -Z unstable-options --report-time
+        run: cargo test --locked --release --test arch_coverage -- --include-ignored -Z unstable-options --report-time
 
       # The GPU runners are permanent. Files that root leaves here block the
       # checkout of the next job that runs outside a container.
@@ -149,8 +149,8 @@ jobs:
           export CUDA_VISIBLE_DEVICES
           echo "Card order: $CUDA_VISIBLE_DEVICES"
           cargo fmt --all --check
-          cargo clippy --release --all-targets --all-features -- -D warnings
-          cargo test --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
+          cargo clippy --locked --release --all-targets --all-features -- -D warnings
+          cargo test --locked --release -- --include-ignored --test-threads=1 -Z unstable-options --ensure-time
 
       # The GPU runners are permanent. Files that root leaves here block the
       # checkout of the next job that runs outside a container.
@@ -199,7 +199,7 @@ jobs:
             echo "  BINS:     $listed" >&2
             exit 1
           fi
-          cargo build --release --bins
+          cargo build --locked --release --bins
           mkdir -p dist
           # shellcheck disable=SC2086
           for b in $BINS; do

@@ -11,6 +11,9 @@ const SESSION_STREAM_PAIRS: usize = 64;
 struct Pool<T> {
     available: Mutex<Vec<T>>,
     returned: Condvar,
+    /// Test hook fired immediately before `Condvar::wait`, while `available` is held.
+    #[cfg(test)]
+    waiting: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl<T> Pool<T> {
@@ -18,6 +21,8 @@ impl<T> Pool<T> {
         Self {
             available: Mutex::new(items),
             returned: Condvar::new(),
+            #[cfg(test)]
+            waiting: Mutex::new(None),
         }
     }
 
@@ -26,6 +31,10 @@ impl<T> Pool<T> {
         loop {
             if let Some(item) = available.pop() {
                 return item;
+            }
+            #[cfg(test)]
+            if let Some(tx) = self.waiting.lock().unwrap().take() {
+                tx.send(()).expect("pool readiness waiter dropped");
             }
             available = self.returned.wait(available).unwrap();
         }
@@ -115,17 +124,17 @@ mod tests {
         let pool = Arc::new(Pool::new(vec![17]));
         let item = pool.take();
         let (ready_tx, ready_rx) = mpsc::channel();
+        *pool.waiting.lock().unwrap() = Some(ready_tx);
         let (taken_tx, taken_rx) = mpsc::channel();
         let waiter_pool = Arc::clone(&pool);
         let waiter = std::thread::spawn(move || {
-            ready_tx.send(()).unwrap();
             taken_tx.send(waiter_pool.take()).unwrap();
         });
-        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let blocked = taken_rx.recv_timeout(Duration::from_millis(50));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter is blocked on the empty pool");
         pool.put(item);
         let returned = taken_rx.recv_timeout(Duration::from_secs(5));
-        assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
         assert_eq!(returned.unwrap(), 17);
         waiter.join().unwrap();
     }

@@ -40,8 +40,8 @@ def convert(source: Path, output: Path) -> None:
             stream.write(
                 struct.pack("<4sIIQQd", b"QMDL", 1, 0, h.size, j.size, offset.item())
             )
-            stream.write(h.tobytes())
-            stream.write(records.tobytes())
+            stream.write(memoryview(np.ascontiguousarray(h)).cast("B"))
+            stream.write(memoryview(records).cast("B"))
 
 
 def main() -> None:

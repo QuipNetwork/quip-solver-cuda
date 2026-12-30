@@ -96,16 +96,34 @@ impl P2 {
     }
 
     pub(crate) fn push(&mut self, x: f64) {
-        if self.seen < 5 {
-            self.q[self.seen] = x;
-            self.seen += 1;
-            if self.seen == 5 {
-                self.q.sort_by(f64::total_cmp);
-            }
+        if self.observe_initial(x) {
             return;
         }
         self.seen += 1;
-        let k = if x < self.q[0] {
+        let k = self.place_sample(x);
+        for i in (k + 1)..5 {
+            self.pos[i] += 1.0;
+        }
+        for i in 0..5 {
+            self.want[i] += self.step[i];
+        }
+        self.adjust_markers();
+    }
+
+    fn observe_initial(&mut self, x: f64) -> bool {
+        if self.seen >= 5 {
+            return false;
+        }
+        self.q[self.seen] = x;
+        self.seen += 1;
+        if self.seen == 5 {
+            self.q.sort_by(f64::total_cmp);
+        }
+        true
+    }
+
+    fn place_sample(&mut self, x: f64) -> usize {
+        if x < self.q[0] {
             self.q[0] = x;
             0
         } else if x >= self.q[4] {
@@ -113,13 +131,10 @@ impl P2 {
             3
         } else {
             (0..4).find(|&i| x < self.q[i + 1]).unwrap_or(3)
-        };
-        for i in (k + 1)..5 {
-            self.pos[i] += 1.0;
         }
-        for i in 0..5 {
-            self.want[i] += self.step[i];
-        }
+    }
+
+    fn adjust_markers(&mut self) {
         for i in 1..4 {
             let d = self.want[i] - self.pos[i];
             let room_up = self.pos[i + 1] - self.pos[i] > 1.0;

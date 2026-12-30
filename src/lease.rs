@@ -1,8 +1,9 @@
 //! Phased MSA lease screening and finite full-solve batches.
 
+use crate::sampler_state::{CudaSampler, MsaSampler};
 use crate::screen::{Screen, ScreenDomain, ScreenError, ScreenParams};
 use crate::screen_policy::{Decision, SelectorKey};
-use crate::{streaming, CudaSampler, IsingGraph, KernelKind, MsaSampler, SampleParams};
+use crate::{streaming, IsingGraph, KernelKind, SampleParams};
 use quip_solver_core::{
     CancelToken, Lease, LeaseSink, SampleError, StreamJob, StreamOutcome, StreamResult,
     TopologyView,

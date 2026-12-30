@@ -411,11 +411,18 @@ mod budget_tests {
         let mut b = DriverBudget::disabled();
         b.enabled = true;
         b.record_completions(4);
-        b.charge(Bucket::Download, Some(std::time::Instant::now()));
+        let mark = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .expect("the monotonic clock can move back one millisecond");
+        b.charge(Bucket::Download, Some(mark));
 
         let first = b.close_window();
         assert_eq!(first.window, 1);
         assert_eq!(first.completions, 4);
+        assert!(
+            first.charged[Bucket::Download.index()] >= std::time::Duration::from_millis(1),
+            "the backdated mark must charge the download bucket"
+        );
 
         let second = b.close_window();
         assert_eq!(second.window, 2);

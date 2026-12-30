@@ -94,6 +94,21 @@ fn hex_to_32(hex: &str) -> Result<[u8; 32], String> {
 /// # Errors
 /// [`CorpusError::TopologySpec`] if the JSON does not decode into the
 /// expected shape.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use quip_solver_cuda::corpus::parse_topology_spec;
+///
+/// let spec = parse_topology_spec(
+///     r#"{"nodes":[0,1],"edges":[[0,1]],"allowed_h_milli":[0],"allowed_j_milli":[1000]}"#,
+/// )?;
+/// assert_eq!(spec.nodes, vec![0, 1]);
+/// assert_eq!(spec.edges, vec![(0, 1)]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_topology_spec(text: &str) -> Result<TopologySpec, CorpusError> {
     serde_json::from_str(text).map_err(|e| CorpusError::TopologySpec(e.to_string()))
 }
@@ -153,6 +168,26 @@ fn build_graph(spec: &TopologySpec, nonce: [u8; 32]) -> Result<IsingGraph, Strin
 /// # Errors
 /// [`CorpusError::Record`] at the first line that fails to decode, whose
 /// nonce is not valid 64-char hex, or whose redraw/edge-resolution fails.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use quip_solver_cuda::corpus::{parse_corpus, parse_topology_spec};
+///
+/// let spec = parse_topology_spec(
+///     r#"{"nodes":[0,1,2,3],"edges":[[0,1],[1,2],[2,3],[0,3]],"allowed_h_milli":[-1000,0,1000],"allowed_j_milli":[-1000,1000]}"#,
+/// )?;
+/// let records = parse_corpus(
+///     "{\"nonce\":\"b4179357b751254ed0e68b5e969dcb50e73fd8c56be192b79d286ff2722d6a72\"}\n",
+///     &spec,
+///     Some(1),
+/// )?;
+/// assert_eq!(records.len(), 1);
+/// assert_eq!(records[0].1.h, vec![1.0, 0.0, 0.0, 0.0]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_corpus(
     text: &str,
     spec: &TopologySpec,

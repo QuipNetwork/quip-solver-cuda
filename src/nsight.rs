@@ -16,6 +16,7 @@
 //! small, fixed shape.
 
 use crate::schema::{BenchRecord, Metric, Source};
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// Failures parsing or folding a Nsight report.
@@ -112,6 +113,36 @@ fn parse_f64(s: &str) -> Result<f64, NsightError> {
         .map_err(|_| NsightError::BadNumber(s.to_owned()))
 }
 
+struct NsysCols {
+    name: usize,
+    total: usize,
+    instances: usize,
+    avg: usize,
+}
+
+fn nsys_cols(header: &[String]) -> Result<NsysCols, NsightError> {
+    Ok(NsysCols {
+        name: find_column(header, "Name")?,
+        total: find_column(header, "Total Time (ns)")?,
+        instances: find_column(header, "Instances")?,
+        avg: find_column(header, "Avg (ns)")?,
+    })
+}
+
+fn parse_nsys_row(line: &str, cols: &NsysCols) -> Result<Option<KernSum>, NsightError> {
+    let fields = split_csv_line(line);
+    let name = field(&fields, cols.name, "Name")?;
+    if !name.contains("self_feeding") {
+        return Ok(None);
+    }
+    Ok(Some(KernSum {
+        total_ns: parse_u64(field(&fields, cols.total, "Total Time (ns)")?)?,
+        instances: parse_u64(field(&fields, cols.instances, "Instances")?)?,
+        avg_ns: parse_u64(field(&fields, cols.avg, "Avg (ns)")?)?,
+        name: name.to_owned(),
+    }))
+}
+
 /// Parse an `nsys stats --report cuda_gpu_kern_sum --format csv` report,
 /// keeping only rows whose kernel name contains `self_feeding` (the two
 /// consensus kernels; a report may also list NVRTC-internal or memcpy rows).
@@ -124,24 +155,12 @@ fn parse_f64(s: &str) -> Result<f64, NsightError> {
 pub fn parse_nsys_kern_sum(csv: &str) -> Result<Vec<KernSum>, NsightError> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header = split_csv_line(lines.next().ok_or(NsightError::NoKernelRow)?);
-    let name_i = find_column(&header, "Name")?;
-    let total_i = find_column(&header, "Total Time (ns)")?;
-    let inst_i = find_column(&header, "Instances")?;
-    let avg_i = find_column(&header, "Avg (ns)")?;
-
+    let cols = nsys_cols(&header)?;
     let mut out = Vec::new();
     for line in lines {
-        let fields = split_csv_line(line);
-        let name = field(&fields, name_i, "Name")?.to_owned();
-        if !name.contains("self_feeding") {
-            continue;
+        if let Some(row) = parse_nsys_row(line, &cols)? {
+            out.push(row);
         }
-        out.push(KernSum {
-            total_ns: parse_u64(field(&fields, total_i, "Total Time (ns)")?)?,
-            instances: parse_u64(field(&fields, inst_i, "Instances")?)?,
-            avg_ns: parse_u64(field(&fields, avg_i, "Avg (ns)")?)?,
-            name,
-        });
     }
     if out.is_empty() {
         return Err(NsightError::NoKernelRow);
@@ -153,7 +172,6 @@ pub fn parse_nsys_kern_sum(csv: &str) -> Result<Vec<KernSum>, NsightError> {
 /// [`parse_ncu_csv`].
 #[derive(Default)]
 struct NcuRow {
-    id: String,
     duration: Option<f64>,
     sm_efficiency: Option<f64>,
     occupancy: Option<f64>,
@@ -168,6 +186,59 @@ const METRIC_OCCUPANCY: &str = "sm__warps_active.avg.pct_of_peak_sustained_activ
 const METRIC_L2_HIT: &str = "lts__t_sector_hit_rate.pct";
 const METRIC_L1_HIT: &str = "l1tex__t_sector_hit_rate.pct";
 const METRIC_DRAM: &str = "dram__throughput.avg.pct_of_peak_sustained_elapsed";
+
+fn ncu_row<'a>(
+    rows: &'a mut Vec<NcuRow>,
+    index_by_id: &mut HashMap<String, usize>,
+    id: &str,
+) -> &'a mut NcuRow {
+    let index = if let Some(&index) = index_by_id.get(id) {
+        index
+    } else {
+        let index = rows.len();
+        index_by_id.insert(id.to_owned(), index);
+        rows.push(NcuRow::default());
+        index
+    };
+    &mut rows[index]
+}
+
+fn store_ncu_metric(entry: &mut NcuRow, metric_name: &str, value: f64) {
+    match metric_name {
+        METRIC_DURATION => entry.duration = Some(value),
+        METRIC_SM_EFFICIENCY => entry.sm_efficiency = Some(value),
+        METRIC_OCCUPANCY => entry.occupancy = Some(value),
+        METRIC_L2_HIT => entry.l2_hit = Some(value),
+        METRIC_L1_HIT => entry.l1_hit = Some(value),
+        METRIC_DRAM => entry.dram = Some(value),
+        _ => {}
+    }
+}
+
+fn row_has_tracked_metric(row: &NcuRow) -> bool {
+    row.duration.is_some()
+        || row.sm_efficiency.is_some()
+        || row.occupancy.is_some()
+        || row.l2_hit.is_some()
+        || row.l1_hit.is_some()
+        || row.dram.is_some()
+}
+
+fn metrics_from_row(row: &NcuRow) -> NcuMetrics {
+    // Round rather than truncate: ncu reports duration as an exact
+    // float nanosecond count in practice, but round defends against
+    // any sub-ns fractional noise in the source report.
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let duration_ns = row.duration.map_or(0, |d| d.max(0.0).round() as u64);
+    NcuMetrics {
+        duration_ns,
+        sm_efficiency_pct: row.sm_efficiency,
+        achieved_occupancy_pct: row.occupancy,
+        l2_hit_rate_pct: row.l2_hit,
+        l1_hit_rate_pct: row.l1_hit,
+        dram_throughput_pct: row.dram,
+    }
+}
 
 /// Parse an `ncu --csv` long-form report (one row per metric per launch),
 /// grouping by the `ID` column into one [`NcuMetrics`] per launch. Launch IDs
@@ -186,57 +257,23 @@ pub fn parse_ncu_csv(csv: &str) -> Result<Vec<NcuMetrics>, NsightError> {
     let metric_value_i = find_column(&header, "Metric Value")?;
 
     let mut by_id: Vec<NcuRow> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
     for line in lines {
         let fields = split_csv_line(line);
-        let id = field(&fields, id_i, "ID")?.to_owned();
-        let metric_name = field(&fields, metric_name_i, "Metric Name")?.to_owned();
+        let id = field(&fields, id_i, "ID")?;
+        let metric_name = field(&fields, metric_name_i, "Metric Name")?;
         let value = parse_f64(field(&fields, metric_value_i, "Metric Value")?)?;
-        let entry = if let Some(e) = by_id.iter_mut().find(|row| row.id == id) {
-            e
-        } else {
-            by_id.push(NcuRow {
-                id,
-                ..NcuRow::default()
-            });
-            let last = by_id.len() - 1;
-            &mut by_id[last]
-        };
-        match metric_name.as_str() {
-            METRIC_DURATION => entry.duration = Some(value),
-            METRIC_SM_EFFICIENCY => entry.sm_efficiency = Some(value),
-            METRIC_OCCUPANCY => entry.occupancy = Some(value),
-            METRIC_L2_HIT => entry.l2_hit = Some(value),
-            METRIC_L1_HIT => entry.l1_hit = Some(value),
-            METRIC_DRAM => entry.dram = Some(value),
-            _ => {}
-        }
+        store_ncu_metric(
+            ncu_row(&mut by_id, &mut index_by_id, id),
+            metric_name,
+            value,
+        );
     }
 
     let out: Vec<NcuMetrics> = by_id
         .into_iter()
-        .filter(|r| {
-            r.duration.is_some()
-                || r.sm_efficiency.is_some()
-                || r.occupancy.is_some()
-                || r.l2_hit.is_some()
-                || r.l1_hit.is_some()
-                || r.dram.is_some()
-        })
-        .map(|r| {
-            // Round rather than truncate: ncu reports duration as an exact
-            // float nanosecond count in practice, but round defends against
-            // any sub-ns fractional noise in the source report.
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let duration_ns = r.duration.map_or(0, |d| d.max(0.0).round() as u64);
-            NcuMetrics {
-                duration_ns,
-                sm_efficiency_pct: r.sm_efficiency,
-                achieved_occupancy_pct: r.occupancy,
-                l2_hit_rate_pct: r.l2_hit,
-                l1_hit_rate_pct: r.l1_hit,
-                dram_throughput_pct: r.dram,
-            }
-        })
+        .filter(row_has_tracked_metric)
+        .map(|row| metrics_from_row(&row))
         .collect();
     if out.is_empty() {
         return Err(NsightError::NoKernelRow);

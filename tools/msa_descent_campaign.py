@@ -46,7 +46,9 @@ from pathlib import Path
 import numpy as np
 
 TARGETS = Path("/home/carback1/quip-data/regimes/new-pow/targets-pp-100.json")
-TELEMETRY = Path("/zfspool/quip-mining/bench-evidence/cuda-sa-limitations/telemetry-run.sh")
+TELEMETRY = Path(
+    "/zfspool/quip-mining/bench-evidence/cuda-sa-limitations/telemetry-run.sh"
+)
 BINARY = Path("target/release/quip-cuda-msa-descent")
 READS = 64
 SWEEPS = 65_536
@@ -95,15 +97,27 @@ def run_one(row: dict, binary: Path, scratch: Path, gpu: int) -> dict:
     model = load_model(row["model"])
     job = scratch / f"{nonce}.json"
     job.write_text(json.dumps(problem(nonce, model)))
-    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
-               CUDA_VISIBLE_DEVICES=str(gpu), TELEMETRY_GPU=str(gpu), NO_COLOR="1")
-    command = [str(TELEMETRY), f"cu7-{nonce[:12]}", "sh", "-c",
-               f'exec "{binary}" --device 0 --solve --log-level info < "{job}"']
+    env = dict(
+        os.environ,
+        CUDA_DEVICE_ORDER="PCI_BUS_ID",
+        CUDA_VISIBLE_DEVICES=str(gpu),
+        TELEMETRY_GPU=str(gpu),
+        NO_COLOR="1",
+    )
+    command = [
+        str(TELEMETRY),
+        f"cu7-{nonce[:12]}",
+        "sh",
+        "-c",
+        f'exec "{binary}" --device 0 --solve --log-level info < "{job}"',
+    ]
     started = time.perf_counter()
     done = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
     wall_s = time.perf_counter() - started
     if done.returncode != 0:
-        raise RuntimeError(f"{nonce[:12]}: exit {done.returncode}: {done.stderr[-2000:]}")
+        raise RuntimeError(
+            f"{nonce[:12]}: exit {done.returncode}: {done.stderr[-2000:]}"
+        )
     solutions = json.loads(done.stdout)
     fields = descent_fields(done.stderr)
     best = min(solutions, key=lambda s: s["energy_milli"])
@@ -127,17 +141,29 @@ def run_one(row: dict, binary: Path, scratch: Path, gpu: int) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", type=Path, required=True, help="JSONL output, appended")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--out", type=Path, required=True, help="JSONL output, appended"
+    )
     parser.add_argument("--binary", type=Path, default=BINARY)
-    parser.add_argument("--limit", type=int, default=None, help="run at most this many models")
-    parser.add_argument("--gpu", type=int, default=0, help="physical GPU index (default 0)")
+    parser.add_argument(
+        "--limit", type=int, default=None, help="run at most this many models"
+    )
+    parser.add_argument(
+        "--gpu", type=int, default=0, help="physical GPU index (default 0)"
+    )
     args = parser.parse_args()
     rows = json.loads(TARGETS.read_text())["ice-charge"]["rows"]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     seen = set()
     if args.out.exists():
-        seen = {json.loads(line)["nonce"] for line in args.out.read_text().splitlines() if line}
+        seen = {
+            json.loads(line)["nonce"]
+            for line in args.out.read_text().splitlines()
+            if line
+        }
     todo = [r for r in rows if r["nonce"] not in seen][: args.limit]
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
@@ -145,12 +171,17 @@ def main() -> None:
             record = run_one(row, binary, Path(scratch), args.gpu)
             with args.out.open("a") as out:
                 out.write(json.dumps(record) + "\n")
-            print(f"{k}/{len(todo)} {record['nonce'][:12]} final {record['final_best']} "
-                  f"margin {record['margin']} wall {record['wall_s']:.1f}s", flush=True)
+            print(
+                f"{k}/{len(todo)} {record['nonce'][:12]} final {record['final_best']} "
+                f"margin {record['margin']} wall {record['wall_s']:.1f}s",
+                flush=True,
+            )
     records = [json.loads(line) for line in args.out.read_text().splitlines() if line]
     met = sum(r["margin"] <= 0 for r in records)
-    print(f"{met} of {len(records)} models at or below qpu80_pp; "
-          f"rescore failures {sum(not r['rescore_ok'] for r in records)}")
+    print(
+        f"{met} of {len(records)} models at or below qpu80_pp; "
+        f"rescore failures {sum(not r['rescore_ok'] for r in records)}"
+    )
 
 
 if __name__ == "__main__":

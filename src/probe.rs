@@ -161,14 +161,26 @@ pub fn open_and_print(
     }
 }
 
-/// The capacity grid of `kernel` on a device with `limits`, as text or JSON.
-fn render_probe(name: &str, kernel: KernelKind, limits: &DeviceLimits, json: bool) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let reads = max_reads(kernel, limits);
-    let instance_count = instances(kernel, limits.sm_count);
-    let per_instance_budget = limits.usable_bytes() / instance_count;
-    let slowdown_reference = match kernel {
+struct ProbeReport<'a> {
+    name: &'a str,
+    kernel: KernelKind,
+    limits: &'a DeviceLimits,
+    reads: usize,
+    instance_count: usize,
+    per_instance_budget: usize,
+    slowdown_reference: &'static str,
+    cells: Vec<ProbeCell>,
+}
+
+fn connectivity_label(conn: Connectivity) -> String {
+    match conn {
+        Connectivity::Degree(degree) => format!("degree {degree}"),
+        Connectivity::Complete => "complete".to_owned(),
+    }
+}
+
+fn slowdown_reference(kernel: KernelKind) -> &'static str {
+    match kernel {
         KernelKind::Msa => {
             "RTX A4000, 128 reads, 48 nonces, per lane-update against degree-20 Binary N=5791"
         }
@@ -178,78 +190,140 @@ fn render_probe(name: &str, kernel: KernelKind, limits: &DeviceLimits, json: boo
         KernelKind::Gibbs => {
             "RTX A4000, 256 reads, 12 nonces, per lane-update against degree-20 Binary N=4800"
         }
-    };
-    let cells = probe(kernel, limits, reads);
-    let connectivity = |conn| match conn {
-        Connectivity::Degree(d) => format!("degree {d}"),
-        Connectivity::Complete => "complete".to_owned(),
+    }
+}
+
+/// The capacity grid of `kernel` on a device with `limits`, as text or JSON.
+fn render_probe(name: &str, kernel: KernelKind, limits: &DeviceLimits, json: bool) -> String {
+    let reads = max_reads(kernel, limits);
+    let instance_count = instances(kernel, limits.sm_count);
+    let report = ProbeReport {
+        name,
+        kernel,
+        limits,
+        reads,
+        instance_count,
+        per_instance_budget: limits.usable_bytes() / instance_count,
+        slowdown_reference: slowdown_reference(kernel),
+        cells: probe(kernel, limits, reads),
     };
     if json {
-        let cells: Vec<_> = cells.iter().map(|cell| serde_json::json!({
-            "connectivity": connectivity(cell.connectivity),
-            "precision": format!("{:?}", cell.precision),
-            "storage": match cell.storage { Storage::Sparse => "Sparse", Storage::Dense => "Dense" },
-            "tier": cell.tier(), "spill": cell.spill,
-            "nodes": cell.nodes, "couplers": cell.couplers,
-            "per_instance_bytes": cell.per_instance_bytes,
-            "expected_slowdown": cell.expected_slowdown,
-            "projected": cell.slowdown_projected,
-        })).collect();
-        return format!(
-            "{}\n",
+        render_probe_json(&report)
+    } else {
+        render_probe_text(&report)
+    }
+}
+
+fn render_probe_json(report: &ProbeReport<'_>) -> String {
+    let cells: Vec<_> = report
+        .cells
+        .iter()
+        .map(|cell| {
             serde_json::json!({
-                "kernel": kernel.name(), "device_name": name, "sm_count": limits.sm_count,
-                "free_bytes": limits.free_bytes, "usable_bytes": limits.usable_bytes(),
-                "instances": instance_count,
-                "per_instance_budget": per_instance_budget,
-                "reads": reads, "betas": MSA_DEFAULT_BETAS, "cells": cells,
-                "slowdown_reference": slowdown_reference,
+                "connectivity": connectivity_label(cell.connectivity),
+                "precision": format!("{:?}", cell.precision),
+                "storage": match cell.storage { Storage::Sparse => "Sparse", Storage::Dense => "Dense" },
+                "tier": cell.tier(), "spill": cell.spill,
+                "nodes": cell.nodes, "couplers": cell.couplers,
+                "per_instance_bytes": cell.per_instance_bytes,
+                "expected_slowdown": cell.expected_slowdown,
+                "projected": cell.slowdown_projected,
             })
+        })
+        .collect();
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "kernel": report.kernel.name(),
+            "device_name": report.name,
+            "sm_count": report.limits.sm_count,
+            "free_bytes": report.limits.free_bytes,
+            "usable_bytes": report.limits.usable_bytes(),
+            "instances": report.instance_count,
+            "per_instance_budget": report.per_instance_budget,
+            "reads": report.reads,
+            "betas": MSA_DEFAULT_BETAS,
+            "cells": cells,
+            "slowdown_reference": report.slowdown_reference,
+        })
+    )
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let mut padded = String::with_capacity(text.len().max(width));
+    padded.push_str(text);
+    let len = text.chars().count();
+    if len < width {
+        padded.extend(std::iter::repeat_n(' ', width - len));
+    }
+    padded
+}
+
+fn render_probe_text(report: &ProbeReport<'_>) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "{}: SMs={} free_bytes={} usable_bytes={} instances={} per_instance_budget={} reads={} betas={MSA_DEFAULT_BETAS}",
+            report.name,
+            report.limits.sm_count,
+            report.limits.free_bytes,
+            report.limits.usable_bytes(),
+            report.instance_count,
+            report.per_instance_budget,
+            report.reads
+        ),
+    );
+    push_line(
+        &mut out,
+        &format!(
+            "{:<12} | {:<60} | {:<60} | {:<60} | {:<60}",
+            "Connectivity", "Binary", "Int8", "Int32", "Float32"
+        ),
+    );
+    for row in report.cells.chunks(4) {
+        out.push_str(&pad_right(&connectivity_label(row[0].connectivity), 12));
+        for cell in row {
+            out.push_str(" | ");
+            out.push_str(&pad_right(&cell.summary(), 60));
+        }
+        out.push('\n');
+    }
+    push_line(&mut out, "Bytes per instance:");
+    push_line(
+        &mut out,
+        &format!(
+            "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
+            "Connectivity", "Binary", "Int8", "Int32", "Float32"
+        ),
+    );
+    for row in report.cells.chunks(4) {
+        push_line(
+            &mut out,
+            &format!(
+                "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
+                connectivity_label(row[0].connectivity),
+                row[0].per_instance_bytes,
+                row[1].per_instance_bytes,
+                row[2].per_instance_bytes,
+                row[3].per_instance_bytes
+            ),
         );
     }
-    writeln!(out, "{name}: SMs={} free_bytes={} usable_bytes={} instances={} per_instance_budget={} reads={reads} betas={MSA_DEFAULT_BETAS}",
-        limits.sm_count, limits.free_bytes, limits.usable_bytes(),
-        instance_count, per_instance_budget).expect("writing to a String cannot fail");
-    writeln!(
-        out,
-        "{:<12} | {:<60} | {:<60} | {:<60} | {:<60}",
-        "Connectivity", "Binary", "Int8", "Int32", "Float32"
-    )
-    .expect("writing to a String cannot fail");
-    for row in cells.chunks(4) {
-        write!(out, "{:<12}", connectivity(row[0].connectivity))
-            .expect("writing to a String cannot fail");
-        for cell in row {
-            write!(out, " | {:<60}", cell.summary()).expect("writing to a String cannot fail");
-        }
-        writeln!(out).expect("writing to a String cannot fail");
-    }
-    writeln!(out, "Bytes per instance:").expect("writing to a String cannot fail");
-    writeln!(
-        out,
-        "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
-        "Connectivity", "Binary", "Int8", "Int32", "Float32"
-    )
-    .expect("writing to a String cannot fail");
-    for row in cells.chunks(4) {
-        writeln!(
-            out,
-            "{:<12} | {:<16} | {:<16} | {:<16} | {:<16}",
-            connectivity(row[0].connectivity),
-            row[0].per_instance_bytes,
-            row[1].per_instance_bytes,
-            row[2].per_instance_bytes,
-            row[3].per_instance_bytes
-        )
-        .expect("writing to a String cannot fail");
-    }
-    writeln!(
-        out,
-        "Slowdown: {slowdown_reference}. Values marked (projected) extend the last timed value \
-         of their series to the probed limit. Unknown for other read counts or outside the \
-         calibrated range."
-    )
-    .expect("writing to a String cannot fail");
+    push_line(
+        &mut out,
+        &format!(
+            "Slowdown: {}. Values marked (projected) extend the last timed value \
+             of their series to the probed limit. Unknown for other read counts or outside the \
+             calibrated range.",
+            report.slowdown_reference
+        ),
+    );
     out
 }
 

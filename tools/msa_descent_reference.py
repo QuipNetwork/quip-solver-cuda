@@ -93,10 +93,19 @@ def install_stand_ins() -> None:
     vars(dimod).update(BinaryQuadraticModel=object, SPIN="SPIN")
     dwave = types.ModuleType("dwave")
     samplers = types.ModuleType("dwave.samplers")
-    vars(samplers).update(SimulatedAnnealingSampler=object, SteepestDescentSolver=object)
+    vars(samplers).update(
+        SimulatedAnnealingSampler=object, SteepestDescentSolver=object
+    )
     vars(dwave).update(samplers=samplers)
-    sys.modules.update({"scipy": scipy, "scipy.sparse": sparse, "dimod": dimod, "dwave": dwave,
-                        "dwave.samplers": samplers})
+    sys.modules.update(
+        {
+            "scipy": scipy,
+            "scipy.sparse": sparse,
+            "dimod": dimod,
+            "dwave": dwave,
+            "dwave.samplers": samplers,
+        }
+    )
 
 
 def copy_research(dest: Path) -> dict[str, str]:
@@ -104,7 +113,8 @@ def copy_research(dest: Path) -> dict[str, str]:
     digests = {}
     for name, src in FILES.items():
         shutil.copyfile(src, dest / name)
-        digests[name] = hashlib.sha256((dest / name).read_bytes()).hexdigest()
+        with (dest / name).open("rb") as stream:
+            digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
     return digests
 
 
@@ -113,7 +123,10 @@ def import_research(dest: Path):
     research sys.path edits in descent.py find them in sys.modules."""
     install_stand_ins()
     sys.path.insert(0, str(dest))
-    modules = {name: importlib.import_module(name) for name in ("prep", "prep_groups", "rescore", "descent")}
+    modules = {
+        name: importlib.import_module(name)
+        for name in ("prep", "prep_groups", "rescore", "descent")
+    }
     for name, module in modules.items():
         file = module.__file__
         if file is None:
@@ -124,7 +137,7 @@ def import_research(dest: Path):
     return modules["descent"]
 
 
-def run_one(D, at: Path) -> dict:
+def run_one(descent_module, at: Path) -> dict:
     spec = json.loads((at / "model.json").read_text())
     model = {
         "h_milli": np.asarray(spec["h_milli"], dtype=np.int64),
@@ -134,14 +147,16 @@ def run_one(D, at: Path) -> dict:
     }
     n = len(model["h_milli"])
     spins = np.fromfile(at / "reads.bin", dtype=np.int8).reshape(spec["reads"], n)
-    ising = D.Ising(model)
-    moves, counts = D.natural_moves(ising)
-    gnat = D.GreedyC(ising, D.MoveSet(ising, moves))
-    loop = D.LoopC(ising, gnat)
+    ising = descent_module.Ising(model)
+    moves, counts = descent_module.natural_moves(ising)
+    gnat = descent_module.GreedyC(ising, descent_module.MoveSet(ising, moves))
+    loop = descent_module.LoopC(ising, gnat)
     raw = ising.energies(spins)
     nat, _ = gnat.descend(spins)
     i = int(raw.argmin())
-    loop_s, rounds = D.nat_loop(ising, gnat, loop, spins[i:i + 1], 0, int(spec["loop_seed"]))
+    loop_s, rounds = descent_module.nat_loop(
+        ising, gnat, loop, spins[i : i + 1], 0, int(spec["loop_seed"])
+    )
     nat_e = ising.energies(nat)
     loop_e = int(ising.energies(loop_s)[0])
     np.ascontiguousarray(nat, dtype=np.int8).tofile(at / "greedy.bin")
@@ -162,13 +177,31 @@ def run_one(D, at: Path) -> dict:
 
 
 def cargo(step: str, data: Path) -> None:
-    subprocess.run(["cargo", "run", "--release", "--example", "msa_descent_reference", "--", step,
-                    str(data)], check=True)
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--release",
+            "--example",
+            "msa_descent_reference",
+            "--",
+            step,
+            str(data),
+        ],
+        check=True,
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--work", type=Path, required=True, help="scratch directory, never the research tree")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--work",
+        type=Path,
+        required=True,
+        help="scratch directory, never the research tree",
+    )
     args = parser.parse_args()
     work = args.work.resolve()
     if RESEARCH.resolve() in (work, *work.parents):
@@ -177,11 +210,22 @@ def main() -> None:
     print(json.dumps({"research_sha256": digests}, indent=1))
     data = work / "data"
     cargo("export", data)
-    D = import_research(work / "research")
+    descent_module = import_research(work / "research")
     for at in sorted(p for p in data.iterdir() if p.is_dir()):
-        result = run_one(D, at)
-        summary = {k: result[k] for k in ("raw_best", "greedy_best", "loop_from", "loop_energy", "loop_rounds",
-                                          "tiles", "tiled_spins", "moves")}
+        result = run_one(descent_module, at)
+        summary = {
+            k: result[k]
+            for k in (
+                "raw_best",
+                "greedy_best",
+                "loop_from",
+                "loop_energy",
+                "loop_rounds",
+                "tiles",
+                "tiled_spins",
+                "moves",
+            )
+        }
         print(at.name, json.dumps(summary))
     cargo("record", data)
 
