@@ -1,6 +1,6 @@
 # `quip-solver-cuda`
 
-CUDA Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3 mining protocol.
+CUDA Ising miners for the [quip.network](https://github.com/QuipNetwork) v0.3 mining protocol.
 Each solver has its own binary. See the list below. **amd64 only.**
 
 Each process binds one CUDA device (`--device N`) and drives it directly.
@@ -73,7 +73,7 @@ The precision options are `binary`, `int8`, `int32`, and `float`.
 | `quip-cuda-gibbs` | heat-bath Gibbs |
 | `quip-cuda-otsuka` | Otsuka cluster annealing for `quip/twisted-ice-dimer` jobs, CUDA SA otherwise |
 
-Each [release](https://gitlab.com/quip.network/quip-solver-cuda/-/releases)
+Each [release](https://github.com/QuipNetwork/quip-solver-cuda/-/releases)
 provides prebuilt `amd64` binaries.
 
 ## Model limits
@@ -119,7 +119,7 @@ cargo build --release
 `cudarc` uses `dynamic-loading`, so the build links against no CUDA libraries.
 The miner loads the CUDA driver and compiles kernels at process start.
 
-[quip.network/quip-solver-core](https://gitlab.com/quip.network/quip-solver-core)
+[quip.network/quip-solver-core](https://github.com/QuipNetwork/quip-solver-core)
 publishes the solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) to crates.io.
 
 ## Running
