@@ -1,6 +1,6 @@
 # quip-miner-cuda
 
-CUDA Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
+CUDA Ising miners for the [quip.network](https://github.com/QuipNetwork) v0.3
 mining protocol: simulated annealing (`quip-cuda-sa`), multi-spin coded
 simulated annealing (`quip-cuda-msa`) and heat-bath Gibbs (`quip-cuda-gibbs`),
 shipped as separate binaries. **amd64 only.**
@@ -38,7 +38,7 @@ declares the read count it can serve when it starts.
 | `quip-screen` | probe screen: ranks PoW nonces for the coordinator (not a miner) |
 
 Prebuilt `amd64` binaries are attached to each
-[Release](https://gitlab.com/quip.network/quip-miner-cuda/-/releases).
+[Release](https://github.com/QuipNetwork/quip-miner-cuda/-/releases).
 
 ## Build
 
@@ -50,7 +50,7 @@ cargo build --release
 the CUDA driver is loaded and kernels are compiled at process start.
 
 The solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) is
-published to crates.io from [quip.network/quip-solver-core](https://gitlab.com/quip.network/quip-solver-core).
+published to crates.io from [quip.network/quip-solver-core](https://github.com/QuipNetwork/quip-solver-core).
 
 ## Running
 
