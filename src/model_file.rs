@@ -253,9 +253,20 @@ fn write_couplers(
 ) -> std::io::Result<()> {
     for (&(u, v), j) in graph.edges.iter().zip(&graph.j) {
         if !dense {
-            // validate_model checked the upper endpoint against u32.
-            out.write_all(&u32::try_from(u).expect("validated endpoint").to_le_bytes())?;
-            out.write_all(&u32::try_from(v).expect("validated endpoint").to_le_bytes())?;
+            let u = u32::try_from(u).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "edge endpoint does not fit u32",
+                )
+            })?;
+            let v = u32::try_from(v).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "edge endpoint does not fit u32",
+                )
+            })?;
+            out.write_all(&u.to_le_bytes())?;
+            out.write_all(&v.to_le_bytes())?;
         }
         out.write_all(&j.to_le_bytes())?;
     }

@@ -87,6 +87,7 @@ pub struct ScreenRun {
 
 /// Single-launch diagnostics for the protocol and threshold regression tests.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ScreenDebug {
     /// Exact minima, excluding padded nonce slots.
     pub best: Vec<i64>,

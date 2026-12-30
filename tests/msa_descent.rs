@@ -656,3 +656,38 @@ fn the_msa_stream_descends_a_regenerated_instance() {
         reads.iter().map(|r| r.energy_milli).min()
     );
 }
+
+#[test]
+fn loop_descent_rejects_tiles_built_for_larger_model() {
+    use quip_solver_cuda::descent::greedy::{DescentError, Ising};
+    use quip_solver_cuda::descent::loop_descent::{loop_descent, IceTiles, LoopLimits};
+
+    let big_edges = vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    let big_j = vec![1000; 6];
+    let big = Ising::new(&[0; 4], &big_edges, &big_j).unwrap();
+    let tiles = IceTiles::new(&big, &[[0, 1, 2, 3]]).unwrap();
+
+    let small = Ising::new(&[0; 2], &[(0, 1)], &[1000]).unwrap();
+    let mut reads = vec![vec![1, -1]];
+    assert_eq!(
+        loop_descent(&small, &tiles, &mut reads, LoopLimits::default(), 7, None),
+        Err(DescentError::Length)
+    );
+}
+
+#[test]
+fn instance_tiles_rejects_coupling_length_mismatch() {
+    use quip_solver_cuda::descent::tiles::instance_tiles;
+
+    let record = &fixture().records[0];
+    let instance = regenerate(record);
+    let base = charged_ice::graph(&instance);
+
+    let mut shorter = base.clone();
+    shorter.j.pop();
+    assert!(instance_tiles(&shorter, &instance).is_err());
+
+    let mut longer = base;
+    longer.j.push(1.0);
+    assert!(instance_tiles(&longer, &instance).is_err());
+}

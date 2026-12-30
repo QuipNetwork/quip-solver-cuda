@@ -393,6 +393,19 @@ mod tests {
     }
 
     #[test]
+    fn fill_coefficients_rejects_mismatched_reuse_with_skipped_edge() {
+        let skipped = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(9, 10)]);
+        let t = SelfFeedingTopology::build(&skipped);
+        let replacement = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
+        assert!(fill_coefficients::<i8>(&t, &replacement, 1000).is_err());
+
+        let mixed = IsingGraph::new(vec![0.0, 0.0, 0.0], vec![1.0, 2.0], vec![(0, 1), (9, 10)]);
+        let t_mixed = SelfFeedingTopology::build(&mixed);
+        let swapped = IsingGraph::new(vec![0.0, 0.0, 0.0], vec![1.0, 2.0], vec![(0, 1), (1, 2)]);
+        assert!(fill_coefficients::<i8>(&t_mixed, &swapped, 1000).is_err());
+    }
+
+    #[test]
     fn edge_pos_places_j_at_both_csr_positions() {
         let graph = g();
         let t = SelfFeedingTopology::build(&graph);

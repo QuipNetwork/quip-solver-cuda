@@ -102,6 +102,7 @@ pub struct ScreenShape {
 }
 
 /// Admission to the screen's exact sign-only domain.
+#[derive(Debug)]
 pub struct ScreenDomain;
 
 impl ScreenDomain {

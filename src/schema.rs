@@ -152,8 +152,7 @@ impl BenchRecord {
             .parts
             .iter()
             .filter(|p| p.scope == Scope::Host)
-            .map(|p| p.total_ns)
-            .sum();
+            .fold(0u64, |acc, p| acc.saturating_add(p.total_ns));
         self.residual_ns = self.model_total_ns.saturating_sub(host_sum);
     }
 }
@@ -207,6 +206,30 @@ mod tests {
             parts: vec![Part::new("upload", Scope::Host, 500, 1, Source::CudaEvent)],
             metrics: vec![],
             residual_ns: 0,
+        };
+        rec.finalize();
+        assert_eq!(rec.residual_ns, 0);
+    }
+
+    #[test]
+    fn finalize_saturates_host_sum_overflow_without_panicking() {
+        let mut rec = BenchRecord {
+            backend: "cuda-sa".into(),
+            device: "TestGPU".into(),
+            nonce: "0x01".into(),
+            topology_hash: "0xaa".into(),
+            reads: 1,
+            sweeps: 1,
+            sweeps_per_beta: 1,
+            nodes: 1,
+            edges: 0,
+            model_total_ns: u64::MAX,
+            parts: vec![
+                Part::new("upload", Scope::Host, u64::MAX, 1, Source::CudaEvent),
+                Part::new("energy_score", Scope::Host, 1, 1, Source::Tracing),
+            ],
+            metrics: vec![],
+            residual_ns: 42,
         };
         rec.finalize();
         assert_eq!(rec.residual_ns, 0);

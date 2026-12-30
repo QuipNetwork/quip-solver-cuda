@@ -98,6 +98,61 @@ pub(crate) fn real_coefficient(value: f64) -> Result<f32, String> {
     Ok(narrowed)
 }
 
+fn check_destination(
+    topology: &SelfFeedingTopology,
+    k: usize,
+    u: usize,
+    v: usize,
+    pos_ij: u32,
+    pos_ji: u32,
+) -> Result<(), String> {
+    let mismatch = || format!("topology mismatch for edge {k} ({u}, {v})");
+    let pos_ij_idx = pos_ij as usize;
+    let pos_ji_idx = pos_ji as usize;
+    if pos_ij_idx >= topology.nnz || (u != v && pos_ji_idx >= topology.nnz) {
+        return Err(mismatch());
+    }
+    if topology.row_ptr.is_empty() {
+        let expected_ij = u
+            .checked_mul(topology.n)
+            .and_then(|base| base.checked_add(v));
+        let expected_ji = v
+            .checked_mul(topology.n)
+            .and_then(|base| base.checked_add(u));
+        if expected_ij != Some(pos_ij_idx) || (u != v && expected_ji != Some(pos_ji_idx)) {
+            return Err(mismatch());
+        }
+    } else {
+        let in_row = |row: usize, target: usize, pos: usize| -> bool {
+            let Some(start) = topology
+                .row_ptr
+                .get(row)
+                .and_then(|&x| usize::try_from(x).ok())
+            else {
+                return false;
+            };
+            let Some(end) = topology
+                .row_ptr
+                .get(row + 1)
+                .and_then(|&x| usize::try_from(x).ok())
+            else {
+                return false;
+            };
+            pos >= start
+                && pos < end
+                && topology
+                    .col_ind
+                    .get(pos)
+                    .and_then(|&c| usize::try_from(c).ok())
+                    == Some(target)
+        };
+        if !in_row(u, v, pos_ij_idx) || (u != v && !in_row(v, u, pos_ji_idx)) {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
 fn fill_converted<T: Copy + Default>(
     topology: &SelfFeedingTopology,
     graph: &IsingGraph,
@@ -118,6 +173,7 @@ fn fill_converted<T: Copy + Default>(
         if u == v && topology.row_ptr.is_empty() {
             continue;
         }
+        check_destination(topology, k, u, v, pos_ij, pos_ji)?;
         let val = convert(graph.j.get(k).copied().unwrap_or(0.0))?;
         j_csr[pos_ij as usize] = val;
         if u != v {

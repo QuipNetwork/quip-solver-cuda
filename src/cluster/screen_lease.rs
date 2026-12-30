@@ -82,16 +82,18 @@ pub struct ScreenCfg {
 /// Default score weights.
 pub const DEFAULT_WEIGHTS: [f64; 4] = [1.0, 0.773, 20.8, 22.2];
 
-fn floats(v: &str) -> Vec<f64> {
+fn floats(v: &str) -> Option<Vec<f64>> {
     v.split(',')
-        .filter_map(|x| x.trim().parse::<f64>().ok())
-        .collect()
+        .map(|x| x.trim().parse::<f64>())
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
 }
 
-fn counts(v: &str) -> Vec<usize> {
+fn counts(v: &str) -> Option<Vec<usize>> {
     v.split(',')
-        .filter_map(|x| x.trim().parse::<usize>().ok())
-        .collect()
+        .map(|x| x.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
 }
 
 /// The settings from the environment; `None` when screening is off.
@@ -116,16 +118,16 @@ pub fn parse_cfg(
     rungs: Option<&str>,
     holders: Option<&str>,
 ) -> Option<ScreenCfg> {
-    let f = counts(screen?);
+    let f = counts(screen?)?;
     if f.len() < 3 || f[0] == 0 || f[2] == 0 {
         return None;
     }
     let weights = score
-        .map(floats)
+        .and_then(floats)
         .filter(|g| g.len() == 4)
         .map_or(DEFAULT_WEIGHTS, |g| [g[0], g[1], g[2], g[3]]);
     let rungs = rungs
-        .map(counts)
+        .and_then(counts)
         .filter(|g| g.len() == 5 && g.iter().all(|&x| x > 0))
         .map_or(DEFAULT_RUNGS, |g| Rungs {
             probe_reads: g[0],
@@ -1053,5 +1055,22 @@ mod tests {
         );
         assert_eq!(cfg.rungs, DEFAULT_RUNGS);
         assert_eq!(cfg.holders, 1);
+    }
+
+    #[test]
+    fn malformed_tokens_reject_entire_setting_group() {
+        assert_eq!(parse_cfg(Some("8,bad,500,16"), None, None, None), None);
+        let cfg = parse_cfg(
+            Some("8,500,16"),
+            Some("1,2,bad,3,4"),
+            Some("64,1024,bad,4,128,65536"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.weights.map(f64::to_bits),
+            DEFAULT_WEIGHTS.map(f64::to_bits)
+        );
+        assert_eq!(cfg.rungs, DEFAULT_RUNGS);
     }
 }

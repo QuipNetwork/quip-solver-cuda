@@ -357,6 +357,9 @@ pub fn loop_descent(
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<u64, DescentError> {
     let nodes = ising.num_nodes();
+    if tiles.mtile.len() != nodes {
+        return Err(DescentError::Length);
+    }
     let mut rng = if seed == 0 { ZERO_SEED } else { seed };
     let mut accepted = 0;
     let mut order: Vec<u32> = Vec::with_capacity(tiles.tiled.len());

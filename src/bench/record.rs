@@ -2,6 +2,7 @@ use crate::schema::{BenchRecord, Part, Scope, Source};
 use crate::streaming::DeviceTimings;
 
 /// One point in the bench config grid.
+#[derive(Debug)]
 pub struct CellConfig {
     /// Reads per model.
     pub reads: u64,
@@ -20,6 +21,7 @@ pub struct CellConfig {
 
 /// Host-seam durations captured for one cell (ns). `jit_ns` is `Some` only on
 /// the first run of a process (one-time NVRTC compile), else `None`.
+#[derive(Debug)]
 pub struct HostSpans {
     /// `problem_setup` span aggregate.
     pub problem_setup_ns: u64,

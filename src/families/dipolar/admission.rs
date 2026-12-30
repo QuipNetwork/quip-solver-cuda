@@ -627,6 +627,9 @@ impl Problem {
     /// directed path between two free vertices, and it gives up after as many
     /// steps as the lattice has links or at a vertex with no way out.
     pub fn propose(&self, state: &State, rng: &mut Rng) -> Option<Vec<u32>> {
+        if state.spins.len() != self.nodes() {
+            return None;
+        }
         let vertices = self.lattice.vertex_count() as usize;
         let v0 = *self.starts.get(rng.index(self.starts.len().max(1)))?;
         let mut index: Vec<Option<usize>> = vec![None; vertices];
@@ -853,9 +856,13 @@ impl State {
     ///
     /// # Errors
     ///
-    /// [`DipolarError::Overflow`], or [`DipolarError::Move`] for an unknown
-    /// link.
+    /// [`DipolarError::Spins`] if the state does not match `problem`,
+    /// [`DipolarError::Overflow`], or [`DipolarError::Move`] for an unknown or
+    /// repeated link.
     pub fn delta(&self, problem: &Problem, links: &[u32]) -> Result<i64, DipolarError> {
+        if self.spins.len() != problem.nodes() || self.field.len() != problem.nodes() {
+            return Err(DipolarError::Spins);
+        }
         let mut flipped = vec![false; self.spins.len()];
         for &e in links {
             let node = *problem
@@ -863,7 +870,11 @@ impl State {
                 .positions
                 .get(e as usize)
                 .ok_or(DipolarError::Move(MoveFault::UnknownLink(e)))?;
-            flipped[node as usize] = true;
+            let slot = flipped.get_mut(node as usize).ok_or(DipolarError::Spins)?;
+            if *slot {
+                return Err(DipolarError::Move(MoveFault::RepeatedLink(e)));
+            }
+            *slot = true;
         }
         let mut delta = 0i64;
         for (i, _) in flipped.iter().enumerate().filter(|(_, &f)| f) {

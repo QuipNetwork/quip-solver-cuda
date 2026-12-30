@@ -942,6 +942,16 @@ mod tests {
     }
 
     #[test]
+    fn msa_max_model_handles_oversized_degree_without_overflow() {
+        let limits = a4000_limits();
+        for degree in [usize::MAX, usize::MAX - 1, i32::MAX as usize] {
+            let shape = msa_max_model(Connectivity::Degree(degree), Precision::Int8, 128, &limits);
+            assert_eq!(shape.nodes, 0);
+            assert_eq!(shape.couplers, 0);
+        }
+    }
+
+    #[test]
     fn msa_default_beta_count_matches_default_sample_parameters() {
         let params = crate::SampleParams::default();
         assert_eq!(

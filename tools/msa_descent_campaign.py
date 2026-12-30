@@ -109,7 +109,10 @@ def run_one(row: dict, binary: Path, scratch: Path, gpu: int) -> dict:
         f"cu7-{nonce[:12]}",
         "sh",
         "-c",
-        f'exec "{binary}" --device 0 --solve --log-level info < "{job}"',
+        'exec "$1" --device 0 --solve --log-level info < "$2"',
+        "sh",
+        str(binary),
+        str(job),
     ]
     started = time.perf_counter()
     done = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
